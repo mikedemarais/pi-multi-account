@@ -25,7 +25,7 @@ test("host provider factories preserve OAuth callbacks, refresh signals, and Cod
 			name: "@earendil-works/pi-ai", type: "module",
 			exports: { ".": "./compat.js", "./compat": "./compat.js", "./providers/*": "./providers/*.js" },
 		}));
-		writeFileSync(join(sdk, "compat.js"), "export const getModel = () => undefined;\n");
+		writeFileSync(join(sdk, "compat.js"), "export const getModel = () => undefined; export const isRetryableAssistantError = () => false;\n");
 		for (const [name, factory] of [
 			["anthropic", "anthropicProvider"], ["openai-codex", "openaiCodexProvider"],
 			["kimi-coding", "kimiCodingProvider"], ["xai", "xaiProvider"],

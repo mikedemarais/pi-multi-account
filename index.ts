@@ -65,7 +65,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { homedir } from "node:os";
 import { Readable } from "node:stream";
 import { dirname, join } from "node:path";
-import { getModel as getHostModel } from "@earendil-works/pi-ai/compat";
+import { getModel as getHostModel, isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent, CompactionResult } from "@earendil-works/pi-coding-agent";
@@ -4069,6 +4069,8 @@ interface HostCompletionRouterAPI {
 export const supportsCodexCompactionDelegate = true;
 export const supportsAnthropicNativeCompaction = true;
 export interface MultiAccountOptions {
+	/** RPC supervisor owns the turn and selected Claude model. Rotate numbered subscriptions only. */
+	supervisedClaudeSlots?: boolean;
 	codexCompaction?: (event: SessionBeforeCompactEvent, ctx: ExtensionContext) =>
 		Promise<{ compaction: CompactionResult } | { cancel: true }>;
 	/** Signed Anthropic compaction with text fallback; see anthropic-compaction.ts. */
@@ -4215,6 +4217,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	let sessionClosed = false;
 	let supersededRoot = false;
 	let manualRouteOwnsErrors = false;
+	const supervisedClaude = (provider?: string) => options.supervisedClaudeSlots === true && /^anthropic-account-\d+$/.test(provider ?? "");
 	const automaticFailoverEnabled = () => config.enabled && !subagentChild && !sessionClosed;
 	debugLogEnabled = config.debugLog;
 	let configuredFallbacks = config.fallbacks.slice();
@@ -7285,6 +7288,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 					!isInvalidated(model.provider) &&
 					providerHasUsableAuth(ctx, model.provider),
 			);
+			if (!options.manualRoundRobin && supervisedClaude(currentModel?.provider)) {
+				models = models.filter(model => supervisedClaude(model.provider) && model.id === currentModel.id);
+			}
 			const sourceBand = modelQualityBand(currentModel?.id, currentModel?.provider);
 			const sourceExceptional = apexIdentity(currentModel?.id);
 			models = models.filter((model: any) => {
@@ -7911,7 +7917,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		reason: string,
 		options: { manual?: boolean } = {},
 	): boolean {
-		if (options.manual || !config.autoContinue) return false;
+		if (options.manual || !config.autoContinue || supervisedClaude(failedModel?.provider)) return false;
 		reconcileCooldownsFromUsage(ctx);
 		pruneCooldowns();
 		if (!isCurrentModelReady(ctx)) return false;
@@ -9054,6 +9060,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			pendingMode?: PendingResumeMode;
 		} = {},
 	): Promise<boolean> {
+		// The supervisor closes a turn at settlement. Only Pi’s bounded in-turn retries own it.
+		if (supervisedClaude(ctx.model?.provider)) return false;
 		const allowRecoveryResume =
 			options.allowWhenAutoContinueDisabled === true;
 		if (
@@ -9632,7 +9640,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// A stop that leaves an armed resume behind in the state file is not a stop: the next
 		// session reads it, `status` reports work pending, and the user is told something is
 		// waiting to continue when nothing is.
-		if (governorStopped() || isBreakerOpen() || userAbortedChain) return;
+		if (governorStopped() || isBreakerOpen() || userAbortedChain || supervisedClaude(failedModel.provider)) return;
 		const from = ref(failedModel.provider, failedModel.id);
 		const alreadyPending = hasPendingResume();
 		const mode = options.mode ?? "auto-continue";
@@ -13501,9 +13509,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// Cancel stale pending work; if the selected model then returns a real limit, normal
 		// failover still applies to that completed request.
 		claimUserControl("manual model selection");
-		// Native /model must get the same one-message reprieve as /multi-account switch.
-		// A cached refusal is not evidence that the user's newly saved key still fails.
-		pinManualChoice(model.provider);
+		// RPC supervisors reapply a launch selection. Only a manual selection gets to probe a cooled slot.
+		if (!supervisedClaude(model.provider)) pinManualChoice(model.provider);
 		if (queuedUserInputs.length > 0) {
 			runBackground("manual model selection queued input resume", ctx, () =>
 				attemptQueuedInputResume(ctx),
@@ -13810,6 +13817,20 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		if (failureKind === "transient" || failureKind === "cursor_stall") {
 			retryTemporaryFailure(ctx, failedModel, errorText);
 		}
+	});
+
+	// A credential or quota rejection is terminal for the account that returned it. Once a
+	// sibling is selected the operation can retry there. Pi classifies retries by message
+	// text. Preserve the provider error and let Pi report the retry outcome before settlement.
+	safeOn("message_end", (event, ctx) => {
+		const m = event.message;
+		if (!supervisedClaude(m?.provider) || m.role !== "assistant" || m.stopReason !== "error" ||
+			!config.autoContinue || ctx.signal?.aborted || isRetryableAssistantError(m) ||
+			!currentPromptSwitch || currentPromptSwitch.from !== ref(m.provider, m.model) ||
+			currentPromptSwitch.to !== ref(ctx.model?.provider, ctx.model?.id) ||
+			m.provider === ctx.model?.provider || m.model !== ctx.model?.id) return;
+		pi.appendEntry("provider-failover-error", { provider: m.provider, model: m.model, error: m.errorMessage });
+		return { message: { ...m, errorMessage: `Upstream request failed on ${m.provider}. Selected ${ctx.model.provider} for retry. See provider-failover-error for the original error.` } };
 	});
 
 	safeOn("agent_end", async (event, ctx) => {
