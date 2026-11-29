@@ -4520,6 +4520,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	const credentialIdentities = new Map<string, string>();
 
 	let currentPromptSwitch: SwitchRecord | undefined;
+	// Pi resets its retry budget on a successful assistant response or settlement.
+	let supervisedRetryAttempts = 0;
 	// Number of auto-continuations issued for the CURRENT task. Crucially this is NOT
 	// reset by the self-triggered re-prompts failover issues (only by a genuine new user
 	// prompt — see before_agent_start), so config.maxAutoContinuesPerPrompt actually bounds
@@ -13741,7 +13743,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 						at: Date.now(),
 					};
 					ctx.ui.notify(
-						`Provider failover: ${provider} access token was rejected, refreshed successfully, and will retry on the same account.`,
+						`Provider failover: ${provider} access token refreshed successfully.`,
 						"info",
 					);
 					return;
@@ -13819,16 +13821,25 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		}
 	});
 
-	// A credential or quota rejection is terminal for the account that returned it. Once a
-	// sibling is selected the operation can retry there. Pi classifies retries by message
-	// text. Preserve the provider error and let Pi report the retry outcome before settlement.
+	// Pi classifies retries by message text. Only promote an account-local refusal after
+	// recovery selected a sibling or refreshed the credential, while Pi can still retry.
 	safeOn("message_end", (event, ctx) => {
 		const m = event.message;
-		if (!supervisedClaude(m?.provider) || m.role !== "assistant" || m.stopReason !== "error" ||
-			!config.autoContinue || ctx.signal?.aborted || isRetryableAssistantError(m) ||
+		if (!options.supervisedClaudeSlots || m?.role !== "assistant") return;
+		if (m.stopReason !== "error") {
+			supervisedRetryAttempts = 0;
+			return;
+		}
+		const retry = pi.getSettings().retry;
+		if (ctx.signal?.aborted || retry?.enabled === false || supervisedRetryAttempts >= (retry?.maxRetries ?? 3)) return;
+		if (isRetryableAssistantError(m)) {
+			supervisedRetryAttempts++;
+			return;
+		}
+		if (!supervisedClaude(m.provider) || !config.autoContinue ||
 			!currentPromptSwitch || currentPromptSwitch.from !== ref(m.provider, m.model) ||
-			currentPromptSwitch.to !== ref(ctx.model?.provider, ctx.model?.id) ||
-			m.provider === ctx.model?.provider || m.model !== ctx.model?.id) return;
+			currentPromptSwitch.to !== ref(ctx.model?.provider, ctx.model?.id) || m.model !== ctx.model?.id) return;
+		supervisedRetryAttempts++;
 		pi.appendEntry("provider-failover-error", { provider: m.provider, model: m.model, error: m.errorMessage });
 		return { message: { ...m, errorMessage: `Upstream request failed on ${m.provider}. Selected ${ctx.model.provider} for retry. See provider-failover-error for the original error.` } };
 	});
@@ -13910,6 +13921,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	});
 
 	safeOn("agent_settled", async (_event, ctx) => {
+		supervisedRetryAttempts = 0;
 		if (!automaticFailoverEnabled() || !ctx.isIdle()) return;
 		await maybeDispatchContinuation(ctx);
 	});
