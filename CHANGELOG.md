@@ -11,7 +11,7 @@ Fork changes on top of upstream main after 1.28.1 (67379b4).
 
 ### Fixed
 
-- A supervised Claude turn can retry the requested model after its access token refreshes on the same subscription. When Pi retries are disabled or the turn has used its budget, the final response reports the original provider error.
+- A supervised Claude turn can retry the requested model after its access token refreshes on the same subscription. If inference rejects the renewed token too, the next available retry goes to a sibling subscription. When Pi retries are disabled or the turn has used its budget, the final response reports the original provider error. A supervised turn with all Claude slots cooling reports that its attempts can end in failure.
 
 - A model selected before `session_start`, such as a host extension restoring its default with `pi.setModel()`, no longer counts as the user's `/model` reprieve. Upstream 1.27.1 gave every native model selection a one-message reprieve, so a restored default whose account was spent stayed selected through the startup preflight. Each session start now clears the reprieve.
 - Every Astra release is in the apex quality band, not only `gpt-6-astra`. `gpt-6.2-astra` matched no quality band and so lost the apex quarantine.

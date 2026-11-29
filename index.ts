@@ -4069,8 +4069,9 @@ interface HostCompletionRouterAPI {
 export const supportsCodexCompactionDelegate = true;
 export const supportsAnthropicNativeCompaction = true;
 export interface MultiAccountOptions {
-	/** RPC supervisor owns the turn and selected Claude model. Rotate numbered subscriptions only. */
-	supervisedClaudeSlots?: boolean;
+	/** Verified children preserve numbered Claude routes. For an unidentified RPC thread,
+	 * only constrain an explicit selection so inherited Pi defaults retain normal routing. */
+	supervisedClaudeSlots?: boolean | "explicit-selection";
 	codexCompaction?: (event: SessionBeforeCompactEvent, ctx: ExtensionContext) =>
 		Promise<{ compaction: CompactionResult } | { cancel: true }>;
 	/** Signed Anthropic compaction with text fallback; see anthropic-compaction.ts. */
@@ -4217,7 +4218,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	let sessionClosed = false;
 	let supersededRoot = false;
 	let manualRouteOwnsErrors = false;
-	const supervisedClaude = (provider?: string) => options.supervisedClaudeSlots === true && /^anthropic-account-\d+$/.test(provider ?? "");
+	const isClaudeSlot = (provider?: string) => /^anthropic-account-\d+$/.test(provider ?? "");
+	let superviseClaudeSelection = options.supervisedClaudeSlots === true;
+	const supervisedClaude = (provider?: string) => superviseClaudeSelection && isClaudeSlot(provider);
 	const automaticFailoverEnabled = () => config.enabled && !subagentChild && !sessionClosed;
 	debugLogEnabled = config.debugLog;
 	let configuredFallbacks = config.fallbacks.slice();
@@ -4522,6 +4525,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	let currentPromptSwitch: SwitchRecord | undefined;
 	// Pi resets its retry budget on a successful assistant response or settlement.
 	let supervisedRetryAttempts = 0;
+	const refreshedClaudeSlots = new Set<string>();
 	// Number of auto-continuations issued for the CURRENT task. Crucially this is NOT
 	// reset by the self-triggered re-prompts failover issues (only by a genuine new user
 	// prompt — see before_agent_start), so config.maxAutoContinuesPerPrompt actually bounds
@@ -12882,6 +12886,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// No one types /model before a session starts: a selection made earlier came from a host
 		// extension restoring its default, and must not shield a spent account from startup routing.
 		manualPinnedProvider = undefined;
+		if (options.supervisedClaudeSlots === "explicit-selection") {
+			superviseClaudeSelection = explicitCli.model && isClaudeSlot(ctx.model?.provider);
+		}
 		hostOwnsSessionModel = typeof ctx?.sessionManager?.getBranch === "function";
 		const rawSessionId = ctx?.sessionManager?.getSessionId?.();
 		const sessionId = typeof rawSessionId === "string" && rawSessionId.length > 0
@@ -13298,6 +13305,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 
 		const delay = nextModelAvailabilityDelayMs(ctx);
 		if (delay !== undefined) {
+			if (supervisedClaude(ctx.model?.provider)) {
+				ctx.ui.notify("No Claude subscription is ready. If Pi exhausts its attempts, this task ends.", "warning");
+				return { action: "continue" as const };
+			}
 			// Never remove a fresh user message from Pi's transcript and hide it in extension-owned
 			// memory. Let the real request record its refusal; the normal failed-turn preservation +
 			// pending resume path can then carry the visible message when an account becomes ready.
@@ -13500,6 +13511,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			return;
 		}
 		if ((event as any).source === "restore") return;
+		if (options.supervisedClaudeSlots === "explicit-selection" && hostOwnsSessionModel) {
+			superviseClaudeSelection = isClaudeSlot(model.provider);
+		}
 		accidentalDirectStartup = false; // An explicit /model selection belongs to the user.
 		if (config.reasoningLevel === "auto" && !explicitCli.thinking && appliedThinkingLevel) {
 			desiredThinkingLevel = appliedThinkingLevel;
@@ -13728,11 +13742,14 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			let reason = errorText;
 			if (
 				isRefreshable(provider) &&
+				!refreshedClaudeSlots.has(provider) &&
 				patternMatch(errorText, FORCE_REFRESH_AUTH_ERROR_PATTERNS)
 			) {
 				const refresh = await forceRefreshProvider(ctx, provider);
 				if (staleError()) return;
 				if (refresh.status === "refreshed") {
+					// If inference rejects the renewed token too, give the sibling the remaining retry.
+					if (supervisedClaude(provider)) refreshedClaudeSlots.add(provider);
 					noteAuthSuccess(provider, modelId);
 					const target = ref(provider, modelId);
 					currentPromptSwitch = {
@@ -13827,6 +13844,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		const m = event.message;
 		if (!options.supervisedClaudeSlots || m?.role !== "assistant") return;
 		if (m.stopReason !== "error") {
+			refreshedClaudeSlots.clear();
 			supervisedRetryAttempts = 0;
 			return;
 		}
@@ -13921,6 +13939,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	});
 
 	safeOn("agent_settled", async (_event, ctx) => {
+		refreshedClaudeSlots.clear();
 		supervisedRetryAttempts = 0;
 		if (!automaticFailoverEnabled() || !ctx.isIdle()) return;
 		await maybeDispatchContinuation(ctx);
