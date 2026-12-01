@@ -11,6 +11,8 @@ Fork changes on top of upstream main after 1.28.1 (67379b4).
 
 ### Fixed
 
+- Anthropic native compaction no longer breaks a session whose tools changed mid-conversation. The summary request repeated the last turn request, which declared the session's original tools and carried later changes inline, so the signed block recorded those changes (`tool_changes`). After compaction Pi declares the current tools up front, so replaying the block removed tools the request never declared, and every later request on that slot and model failed with 400 `tool_reference_unresolved`. A summary whose range contains a tool change is now built against the current tools (one uncached request), and a block that records tool changes is not replayed; sessions that already hold one send the text summary instead.
+
 - A supervised Claude turn can retry the requested model after its access token refreshes on the same subscription. If inference rejects the renewed token too, the next available retry goes to a sibling subscription. When Pi retries are disabled or the turn has used its budget, the final response reports the original provider error. A supervised turn with all Claude slots cooling reports that its attempts can end in failure.
 
 - A model selected before `session_start`, such as a host extension restoring its default with `pi.setModel()`, no longer counts as the user's `/model` reprieve. Upstream 1.27.1 gave every native model selection a one-message reprieve, so a restored default whose account was spent stayed selected through the startup preflight. Each session start now clears the reprieve.

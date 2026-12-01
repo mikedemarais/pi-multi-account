@@ -8,6 +8,13 @@
  * text. On later requests from the same provider slot and model, the summary message is
  * replaced by the signed block. Any failure leaves Pi's ordinary text compaction in charge.
  *
+ * A signed block records the inline tool changes (`tool_addition`/`tool_removal`) of its
+ * summary request in `tool_changes`, and Anthropic resolves them against the replaying
+ * request's top-level tools. After compaction Pi declares the session's current tools up
+ * front, so replaying recorded changes names tools that request never declared and fails with
+ * 400 `tool_reference_unresolved`. A summary request therefore carries no inline tool changes,
+ * and a block that records any is not replayed.
+ *
  * Loaded lazily from index.ts (only when the feature is on) because it needs Pi's
  * `convertToLlm`; the rest of the extension avoids value imports from Pi packages.
  */
@@ -57,12 +64,12 @@ function signedBlock(value: unknown): Json {
 	return value;
 }
 
-/** The checkpoint on `entry`, only if it belongs to this provider slot and model. */
+/** The checkpoint on `entry`, only if it belongs to this provider slot and model and records no tool changes (see the header). */
 export function checkpointFor(entry: CompactionEntry | undefined, model: Model): NativeCheckpoint | undefined {
 	const native = isRecord(entry?.details) ? entry.details.anthropicNative : undefined;
 	if (!entry || !isRecord(native) || native.version !== 1 || native.provider !== model.provider || native.model !== model.id
 		|| native.firstKeptEntryId !== entry.firstKeptEntryId || native.summaryHash !== hash(entry.summary)) return undefined;
-	try { signedBlock(native.block); } catch { return undefined; }
+	try { if (signedBlock(native.block).tool_changes?.length) return undefined; } catch { return undefined; }
 	return native as NativeCheckpoint;
 }
 
@@ -143,7 +150,8 @@ export function parseSummary(response: Json, modelId: string) {
  * The last foreground request's transcript (system messages included) up to the end of the
  * summarized range. A summary request built from it repeats that request byte for byte up
  * to the cut, so Anthropic reads it from the prompt cache instead of writing it again.
- * Undefined when the transcript does not reach exactly the last summarized message.
+ * Undefined when the transcript does not reach exactly the last summarized message, or when
+ * the tools change inside that range (inline changes would be recorded; see the header).
  */
 export function cachedHistory(transcript: readonly any[] | undefined, history: readonly any[]): any[] | undefined {
 	const last = history.at(-1);
@@ -152,6 +160,7 @@ export function cachedHistory(transcript: readonly any[] | undefined, history: r
 	while (at >= 0 && !(transcript[at]?.role === last.role && transcript[at]?.timestamp === last.timestamp)) at--;
 	if (at < 0) return undefined;
 	const prefix = transcript.slice(0, at + 1);
+	if (prefix.slice(1).some((message) => message?.role === "system" && (message.toolsAdded?.length || message.toolsRemoved?.length))) return undefined;
 	// Byte for byte the summarized messages, else the summary would cover something else.
 	const tail = prefix.filter((message) => message?.role !== "system").slice(-history.length);
 	return tail.length === history.length && tail.every((message, index) => JSON.stringify(message) === JSON.stringify(history[index])) ? prefix : undefined;

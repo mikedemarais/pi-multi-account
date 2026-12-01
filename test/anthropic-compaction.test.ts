@@ -155,3 +155,66 @@ test("with the live transcript, native compaction repeats that request up to the
 	assert.equal(await capture((fetch) => nativeCompaction(event, ctx, tools, fetch, transcript.slice(0, 2))).then((body) => body.tools[0].name), "lookup",
 		"a transcript that does not reach the cut falls back to the rebuilt request");
 });
+
+/**
+ * A session that declared `mcp__t3_code__*` tools up front and later swapped them for
+ * `mcp__t3-code__*` copies through a mid-conversation system message (inline tool changes).
+ */
+function renamedToolsSession() {
+	const tool = (name: string) => ({ name, description: "Synthetic", parameters: { type: "object", properties: {} } });
+	const before = ["mcp__t3_code__task_cancel", "mcp__t3_code__task_status"];
+	const after = before.map((name) => name.replace("t3_code", "t3-code"));
+	const sm = SessionManager.inMemory("/tmp");
+	sm.appendMessage({ role: "system", content: "SYSTEM", toolsAdded: [tool("read"), ...before.map(tool)], timestamp: 0 } as any);
+	sm.appendMessage({ role: "user", content: "first question", timestamp: 1 });
+	sm.appendMessage({ ...assistant("first answer"), timestamp: 2 } as any);
+	sm.appendMessage({ role: "system", content: "", toolsRemoved: before.map((name) => ({ name })), toolsAdded: after.map(tool), timestamp: 3 } as any);
+	sm.appendMessage({ role: "user", content: "second question", timestamp: 4 });
+	const kept = sm.appendMessage({ ...assistant("kept answer"), timestamp: 5 } as any);
+	const ctx: any = { model: slot, sessionManager: sm, getSystemPrompt: () => "SYSTEM", thinkingLevel: "high",
+		modelRegistry: { streamSimple: (m: any, c: any, o: any) => streamSimple(m, c, { ...o, apiKey: "sk-ant-api-test" }) } };
+	// What Anthropic signs for a summary request that declares `before` with the change inline.
+	const stale = { ...block(), tool_changes: [...before.map((name) => ({ type: "tool_removal", tool: { type: "tool_reference", name } })),
+		...after.map((name) => ({ type: "tool_addition", tool: { type: "tool_definition", definition: tool(name) } }))] };
+	return { sm, ctx, kept, before, after, current: [tool("read"), ...after.map(tool)], stale };
+}
+
+test("a summary after a mid-conversation tool change declares the current tools, so its block records no tool changes", async () => {
+	const { sm, ctx, kept, after, current } = renamedToolsSession();
+	const transcript = sm.buildSessionContext().messages;
+	assert.equal(transcript.filter((message: any) => message.role === "system").length, 2, "fixture: the live transcript carries the tool change");
+	const event: any = { signal: new AbortController().signal, preparation: { firstKeptEntryId: kept, tokensBefore: 1, settings: { reserveTokens: 16_384 },
+		messagesToSummarize: transcript.filter((message: any) => message.role !== "system" && message.timestamp < 5), turnPrefixMessages: [] } };
+	let body: any;
+	await nativeCompaction(event, ctx, current, async (_url: any, init: any) => { body = JSON.parse(init.body); return reply(); }, transcript);
+	const wire = JSON.stringify(body.messages);
+	assert(!wire.includes("tool_removal") && !wire.includes("tool_addition"), "no inline tool changes for the block to record");
+	assert.deepEqual(body.tools.filter((tool: any) => !tool.defer_loading).map((tool: any) => tool.name), ["read", ...after],
+		"top-level tools are the ones requests after compaction declare");
+	assert(wire.includes("first question") && wire.includes("second question"), "the whole discarded range is summarized");
+});
+
+test("a checkpoint whose block records tool changes is not replayed, so the request is not refused for an unknown tool", async () => {
+	const { sm, ctx, kept, before, stale } = renamedToolsSession();
+	const summary = "SIGNED SUMMARY";
+	const native = (block: any) => ({ anthropicNative: { version: 1, provider: slot.provider, model: slot.id, block,
+		summaryHash: createHash("sha256").update(summary).digest("hex"), firstKeptEntryId: kept } });
+	sm.appendCompaction(summary, kept, 100, native(stale), true);
+	sm.appendMessage({ role: "user", content: "new question", timestamp: 6 });
+	const send = async () => {
+		let body: any;
+		await streamSimple(ctx.model, { messages: convertToLlm(ctx.sessionManager.buildSessionContext().messages) }, {
+			apiKey: "sk-ant-api-test", maxRetries: 0, onPayload: (payload: any) => replay(payload, ctx),
+			fetch: async (_url: any, init: any) => { body = JSON.parse(init.body); return new Response("{}", { status: 400 }); },
+		} as any).result();
+		return body;
+	};
+	const body = await send();
+	assert(!before.some((name) => JSON.stringify(body.tools).includes(name)), "premise: after compaction the old tool names are not declared");
+	assert(!JSON.stringify(body.messages).includes('"compaction"'), "the stale block is not replayed");
+	assert(JSON.stringify(body.messages).includes("<summary>"), "the text summary is sent instead");
+	// Control: the same checkpoint without tool changes replays.
+	const { tool_changes: _, ...clean } = stale;
+	sm.appendCompaction(summary, kept, 100, native(clean), true);
+	assert.deepEqual((await send()).messages[0].content[0], clean);
+});
