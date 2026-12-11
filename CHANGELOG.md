@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-Fork changes on top of upstream main after 1.28.1 (67379b4).
+Fork changes on top of upstream main after 1.29.0 (2f2c2c6). The fork retains Anthropic OAuth billing-header/system shaping and local `claude --version` user-agent detection after upstream 1.29.0 (#120) retired billing metadata synthesis.
 
 ### Fixed
 
@@ -55,7 +55,26 @@ Fork changes on top of upstream main after 1.28.1 (67379b4).
 
 ## [Unreleased]
 
+### Changed
+
+- A rate or quota refusal from an unmanaged provider without quota telemetry (for example `claude-code`) no longer writes a six-hour provider cooldown to disk. The current task fails over and does not return to that provider. The refusal sets a fixed, session-only deadline from the moment it arrived: the full `Retry-After` the provider sent (even if it is longer than six hours), or `transientCooldownMs` (1 min) without one. A new prompt neither shortens nor restarts that deadline; after it, the next user message tries the original model again. The extension does not decide anything from the wording of the error. Authentication failures keep their existing cooldowns.
+- An OpenRouter 402 whose JSON metadata says `limit_source: "openrouter_credits"` is credit exhaustion reported by the provider itself, so it keeps the persisted provider cooldown and survives a restart. A 402 with `metadata.reason: "in_flight_budget_exhausted"` (positive balance, too many concurrent paid requests) records nothing on disk. If the host passed a `Retry-After` for that 402, it becomes a session-only deadline that holds new prompts like any other refusal, whether or not `autoContinue` is on. With `autoContinue`, the same route is retried at that time, bound to the session branch entry of the exact failed turn. The retry is kept in this session only. It does not run if the host cannot show the session branch, if another entry collides with that turn, if the branch no longer ends at it, if the task was answered while the retry was starting, or if the host cannot select that exact route again. It only continues the failed turn: when Pi refuses to continue, no continuation prompt is injected. A cached response whose status differs from the one the final error names (`429`, `HTTP 429 Too Many Requests`, `503 Service Unavailable`, `status code 429`) is discarded before the error is classified, so a cached 402 can neither turn a 503 into a limit nor set the deadline of a 429. Stock Pi 1.4 and 1.6 adapters do not pass headers for a non-2xx 402, so on those hosts the extension reports the refusal and does not invent a deadline or arm a wake.
+- While the selected provider, or the one a task was moved off, is waiting out a refusal and no other route is ready, a new prompt is not sent. Prompt templates, skills and any other text that only starts with `/` or `!` (for example a print-mode prompt `/tmp/notes.txt`) are held too. Registered extension commands such as `/multi-account`, the TUI editor's built-ins (`/model`) and `!` shell shortcuts still run, because Pi handles them before the extension sees the input. Anything that does reach it is a prompt, including a command name after leading whitespace or a tab and `prompt(..., { expandPromptTemplates: false })`. A prompt typed while the session is busy, including steer and follow-up messages, is checked the same way instead of being queued past the gate. In the TUI the text goes back to the editor only if the editor is empty, so a newer draft is never overwritten. RPC clients get a notification. Headless print and JSON modes, whose UI is a no-op, write the rejection to stderr. The exit status is not changed: an extension cannot tell `pi -p` from an SDK host binding print mode without a UI. An SDK host with its own UI gets the notification instead. The prompt text is never logged.
+
 ### Added
+
+- `/multi-account reset <provider>` clears only that provider's cooldowns. The change is written under the state-file lock first and memory is updated only after that write succeeds. If another Pi process holds the lock, nothing changes and the command says so. Once the write has landed, the reset is reported as done even if the merged file contains another session's entry this build cannot read; that entry is skipped and left on disk. An unknown provider name is reported and changes nothing.
+- Cooldown notices name the provider, the cause, and the local expiry time with the remaining delay, plus the reset command.
+
+### Fixed
+
+- **Pi 1.7 / 1.8 host compatibility in Antigravity streams.** Adapt to `@earendil-works/pi-ai` 1.7+ passing `Model` (instead of `model.id`) to `supportsGoogleStrictToolSampling` and returning `"xhigh"` from `resolveGoogleThinkingLevel` (clamping token-budget models to `"high"`), while preserving compatibility with Pi 0.85.1–1.6.0. Added Pi `1.7.0` and `1.8.0` to the CI host-compatibility matrix and grouped `@earendil-works/*` in Dependabot so SDK packages update together.
+
+## [1.29.0] — 2026-11-24
+
+### Added
+
+- **Google account connection entrypoint (`/google`).** Use the OS default browser and existing Antigravity OAuth/risk consent, then save a new account under the shared auth lock and refresh its discovered models. Preserve occupied slots, reject duplicate identities including proxy shadows, and cancel/join pending login on shutdown. Show Studio and CLI as not yet connected without inferring subscription eligibility or enabling paid APIs. This first slice does not yet unlock Studio web allowance.
 
 - **Gemini 4 Carbon qualification and subscription guidance.** Account-discovered Carbon IDs retain their own metadata and signed tool replay; footer labels no longer confuse Carbon with Argon. Document AI Studio UI-only allowances, separate Gemini API billing/Cloud credits, and the unimplemented CLI integration boundary.
 
@@ -63,7 +82,12 @@ Fork changes on top of upstream main after 1.28.1 (67379b4).
 
 ### Fixed
 
-- Update the Claude Code billing-header version to npm's reviewed `2.1.322` release (issue #116), superseding the older version in the automated report.
+- Resolve the Google message/tool helpers from the running Pi host's public exports, not the extension directory or a file next to the compat alias. Covers managed installs and stale nested SDKs on Node and npm-bundled Pi, including Pi 1.5.1 and 1.6.0 ([#117](https://github.com/Sarrius/pi-multi-account/issues/117), based on [#118](https://github.com/Sarrius/pi-multi-account/pull/118) by @elijah7x).
+- Repaint cached quota status after Pi clears the footer without issuing additional network requests.
+
+- **Anthropic request identity (#120):** remove extension-generated Claude Code billing/version fields and prompt rewriting, including on the child proxy. Preserve native payloads. Remove the obsolete weekly version tracker. This does not grant subscription access where the provider requires its official client.
+- **Kimi model fidelity (#123):** hydrate existing numbered slots from the running host's chat catalog on cold startup and rediscovery, including same-ID metadata updates, preserving the exact selected model. OAuth spares still do not publish credentials or static child routes.
+- **Native compaction backoff (#122):** record an explicit, attributable Kimi summary quota refusal on the account that was actually called. Do not infer quota from cancellation, penalize an unrelated selected account or replay the summary.
 
 - **Avoid Gemini-only strict-sampling mutations for Antigravity Claude tools.** Claude rejects required strict sampling before dispatch and leaves preferred strict sampling disabled. Disjoint-type unions use the legacy bridge's `oneOf` representation; overlapping unions retain `anyOf` rather than silently narrowing valid input. These are adapter compatibility checks, not a guarantee that every upstream schema is supported.
 - **Keep unknown stored Antigravity quota unknown.** Only the raw protobuf response can imply zero from an omitted fraction; normalized catalog entries cannot. Unknown quota is no longer labelled unmetered or used to claim all models are exhausted.
