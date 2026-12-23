@@ -39,6 +39,13 @@ async function turn(ctx: any) {
 
 test("eligibility: direct Claude API slots and documented models only", () => {
 	assert(eligible(base) && eligible(slot));
+	for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+		for (const provider of ["anthropic-account-1", "anthropic-account-2"]) {
+			assert(eligible({ ...slot, id, provider }));
+		}
+		assert(!eligible({ ...slot, id, provider: "anthropic-api" }));
+		assert(!eligible({ ...slot, id: id + "-preview" }));
+	}
 	assert(!eligible({ ...slot, provider: "claude-code" }));
 	assert(!eligible({ ...slot, baseUrl: "https://proxy.example.com" }));
 	assert(!eligible({ ...slot, id: "claude-haiku-4-5" }));
