@@ -12971,9 +12971,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// keep the SDK's fresh usage estimate and lower cap after the tool.
 		// Claude accepting the view ends its handoff too: Pi's threshold and the
 		// API's own overflow error own later growth, not our local estimate.
-		if (event.message?.stopReason !== "toolUse" || ctx.model?.api === "anthropic-messages" ||
-			(ctx.model?.api === "openai-codex-responses" &&
-				ctx.model.maxTokens < ctx.model.contextWindow)) handoff.settle(event.message);
+		if (event.message?.stopReason !== "toolUse" || ((ctx.model?.api === "anthropic-messages" || ctx.model?.api === "openai-codex-responses") &&
+			ctx.model.maxTokens < ctx.model.contextWindow)) handoff.settle(event.message);
 		if (localSummaryStop && ctx.signal === localSummaryStop && !localSummaryStop.aborted && event.message?.role === "assistant") {
 			const message = recoveryRetryGate.annotateLocalStop(ctx.sessionManager, ctx.model, event.message);
 			if (message) return { message };

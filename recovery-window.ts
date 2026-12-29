@@ -86,19 +86,15 @@ export function destinationBudget(model: RecoveryModel, reserveTokens?: number, 
 		output,
 		inputTokens: Math.max(0, Math.min(positive(model.maxInputTokens, window) - margin, window - reserve)),
 		// A separate memory/transport bound, never a conversion of contextWindow to bytes.
-		requestBytes: Math.min(16 * 1024 * 1024, positive(model.inputLimits?.maxRequestBytes, Infinity)),
+		// Claude declares 32 MiB, which a screenshot-heavy history can approach.
+		requestBytes: Math.min((model.api === "anthropic-messages" ? 32 : 16) * 1024 * 1024,
+			positive(model.inputLimits?.maxRequestBytes, 16 * 1024 * 1024)),
 		// Some SDKs default to the entire model output cap, then clamp using a
 		// different input estimate. Leave room for framing, but preserve the
 		// output allowance we planned for. Never raise a smaller caller cap.
 		outputRoom: (input: number) => Math.max(output, window - margin - Math.ceil(input * 1.05)),
 	};
 }
-
-/** The reserve a request must respect to be sent at all. Claude's window is far
- * larger than a useful working set, so owners set a big reserve to summarize
- * early (700k of 1M). That is Pi's compaction threshold, not a request limit. */
-export const admissionReserve = (model: RecoveryModel, reserveTokens?: number) =>
-	model.api === "anthropic-messages" ? undefined : reserveTokens;
 
 // A measurement comes only from a successful response in this run. The
 // journal, transformed projection and provider body each have their own

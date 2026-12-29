@@ -3,11 +3,14 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { RECOVERY_DETAIL, RECOVERY_VIEW } from "./recovery-archive.ts";
 import { recoveryProjectionKey } from "./recovery-guard.ts";
 import { RECOVERY_TOOL_NAMES } from "./recovery-tools.ts";
-import { admissionReserve, destinationBudget, fitsDestination, fitsProtectedPrefix, journalPrefix, measureCodexInput, planDestination,
+import { destinationBudget, fitsDestination, fitsProtectedPrefix, journalPrefix, measureCodexInput, planDestination,
 	type CodexMeasurement, type CodexMeter } from "./recovery-window.ts";
 
 export const recoveryRouteKey = (model: any) => JSON.stringify([model?.provider, model?.id, model?.api, model?.contextWindow, model?.maxTokens,
 	model?.maxInputTokens, model?.inputLimits?.maxRequestBytes]);
+// Owners set a large Claude reserve to summarize early (700k of 1M). That is
+// Pi's compaction threshold, not a limit on what a request may contain.
+const admissionReserve = (model: any, reserveTokens?: number) => model.api === "anthropic-messages" ? undefined : reserveTokens;
 const journal = (ctx: any): any[] => ctx.sessionManager.buildSessionProjection().entries.flatMap((entry: any) => entry.messages);
 const projection = (ctx: any) => journal(ctx).filter(message => message.role !== "system");
 const transcript = (system: any[]) => system.length ? JSON.stringify(system) : undefined;
@@ -69,7 +72,7 @@ export function createDestinationHandoff(pi: ExtensionAPI,
 		const system = messages.filter(m => m.role === "system");
 		const visible = visibleMessages(messages);
 		const prefix = settings(ctx);
-		if (phase === "request") prefix.reserveTokens = admissionReserve(ctx.model, prefix.reserveTokens);
+		prefix.reserveTokens = admissionReserve(ctx.model, prefix.reserveTokens);
 		const input = measured && measured.run === ctx.signal && measured.epoch === epoch() &&
 			measured.file === ctx.sessionManager.getSessionFile?.() && measured.route === recoveryRouteKey(ctx.model)
 			? measured.input : undefined;
