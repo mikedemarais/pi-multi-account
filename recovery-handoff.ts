@@ -3,7 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { RECOVERY_DETAIL, RECOVERY_VIEW } from "./recovery-archive.ts";
 import { recoveryProjectionKey } from "./recovery-guard.ts";
 import { RECOVERY_TOOL_NAMES } from "./recovery-tools.ts";
-import { destinationBudget, fitsDestination, fitsProtectedPrefix, journalPrefix, measureCodexInput, planDestination,
+import { admissionReserve, destinationBudget, fitsDestination, fitsProtectedPrefix, journalPrefix, measureCodexInput, planDestination,
 	type CodexMeasurement, type CodexMeter } from "./recovery-window.ts";
 
 export const recoveryRouteKey = (model: any) => JSON.stringify([model?.provider, model?.id, model?.api, model?.contextWindow, model?.maxTokens,
@@ -69,6 +69,7 @@ export function createDestinationHandoff(pi: ExtensionAPI,
 		const system = messages.filter(m => m.role === "system");
 		const visible = visibleMessages(messages);
 		const prefix = settings(ctx);
+		if (phase === "request") prefix.reserveTokens = admissionReserve(ctx.model, prefix.reserveTokens);
 		const input = measured && measured.run === ctx.signal && measured.epoch === epoch() &&
 			measured.file === ctx.sessionManager.getSessionFile?.() && measured.route === recoveryRouteKey(ctx.model)
 			? measured.input : undefined;
@@ -196,7 +197,7 @@ export function createDestinationHandoff(pi: ExtensionAPI,
 				const meter = request?.meter;
 				if (meter) meter.sample.wire = undefined;
 				const probe = meter && { ...meter, sample: { ...meter.sample } };
-				const fits = !!request && fitsDestination(payload, actual, settings(ctx).reserveTokens, probe);
+				const fits = !!request && fitsDestination(payload, actual, admissionReserve(actual, settings(ctx).reserveTokens), probe);
 				// A terminal run veto must win before Pi turns a size error into a
 				// new post-run compaction, when the original signal is already gone.
 				beforeSend?.(ctx, actual, fits);

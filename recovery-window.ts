@@ -28,31 +28,37 @@ export function estimateRecoveryTokens(text: string): number {
 
 // The transport limit counts the exact JSON, including every Base64 byte.
 // Vision inputs are not tokenized as that text. Only recognize Pi image
-// blocks in the preview and the corresponding typed Responses input fields
-// on the final wire. Never discount a data URI in text, tools or arguments.
+// blocks in the preview and the corresponding typed Responses or Messages
+// fields on the final wire. Never discount a data URI in text, tools or arguments.
 const IMAGE_TOKENS = 4096; // conservative planning allowance vs Pi's ~1200; not a tokenizer
 function inputTokens(serialized: string, model: RecoveryModel, preview: boolean) {
 	let tokens = estimateRecoveryTokens(serialized);
-	if ((model.api !== "openai-codex-responses" && model.api !== "openai-responses") ||
+	const claude = model.api === "anthropic-messages";
+	if ((!claude && model.api !== "openai-codex-responses" && model.api !== "openai-responses") ||
 		!Array.isArray(model.input) || !model.input.includes("image") ||
-		!serialized.includes(preview ? '"type":"image"' : '"type":"input_image"')) return tokens;
+		!serialized.includes(preview || claude ? '"type":"image"' : '"type":"input_image"')) return tokens;
 	// Inspect exactly what was serialized, not a second read of live payload
 	// getters, and leave all wrapper bytes and unrelated properties charged.
 	const json = JSON.parse(serialized);
-	const items = preview ? json : json?.input;
+	const items = preview ? json : claude ? json?.messages : json?.input;
 	if (!Array.isArray(items)) return tokens;
 	for (const item of items) {
 		const user = item?.role === "user" && (item.type === undefined || item.type === "message");
 		const tool = item?.type === "function_call_output" || item?.type === "custom_tool_call_output";
-		const parts = preview ? (user || item?.role === "toolResult" ? item.content : undefined) :
+		let parts = preview ? (user || item?.role === "toolResult" ? item.content : undefined) :
 			user ? item.content : tool ? item.output : undefined;
+		// Messages nests a tool's images inside the user turn that returns it.
+		if (claude && !preview && Array.isArray(parts))
+			parts = parts.flatMap((part: any) => part?.type === "tool_result" && Array.isArray(part.content) ? part.content : [part]);
 		if (!Array.isArray(parts)) continue;
 		for (const part of parts) {
 			let data: string;
-			if (preview) {
-				if (part?.type !== "image" || typeof part.data !== "string" || typeof part.mimeType !== "string" ||
-					!/^image\/(png|jpeg|webp|gif)$/.test(part.mimeType)) continue;
-				data = part.data;
+			if (preview || claude) {
+				if (part?.type !== "image" || (!preview && part.source?.type !== "base64")) continue;
+				const [bytes, mimeType] = preview ? [part.data, part.mimeType] : [part.source.data, part.source.media_type];
+				if (typeof bytes !== "string" || typeof mimeType !== "string" ||
+					!/^image\/(png|jpeg|webp|gif)$/.test(mimeType)) continue;
+				data = bytes;
 			} else {
 				if (part?.type !== "input_image" || typeof part.image_url !== "string" ||
 					(part.detail !== "auto" && part.detail !== "low")) continue;
@@ -87,6 +93,12 @@ export function destinationBudget(model: RecoveryModel, reserveTokens?: number, 
 		outputRoom: (input: number) => Math.max(output, window - margin - Math.ceil(input * 1.05)),
 	};
 }
+
+/** The reserve a request must respect to be sent at all. Claude's window is far
+ * larger than a useful working set, so owners set a big reserve to summarize
+ * early (700k of 1M). That is Pi's compaction threshold, not a request limit. */
+export const admissionReserve = (model: RecoveryModel, reserveTokens?: number) =>
+	model.api === "anthropic-messages" ? undefined : reserveTokens;
 
 // A measurement comes only from a successful response in this run. The
 // journal, transformed projection and provider body each have their own
