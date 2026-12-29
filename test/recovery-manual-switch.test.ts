@@ -44,7 +44,7 @@ test("an explicit switch to a large window after failed recovery dispatches the 
 				// The production registration wrapper runs its admission check before dispatch.
 				await options.onPayload?.({ messages: context.messages, tools: context.tools ?? [] }, model);
 				if (model.provider === a) throw new Error("You have hit your ChatGPT usage limit (plus plan). Try again in ~147 min.");
-				if (JSON.stringify(context).includes("Prepare a coherent current-work handoff")) message.content = [{ type: "text", text: " " }];
+				if (JSON.stringify(context).includes("You are a context summarization assistant")) message.content = [{ type: "text", text: " " }];
 				else { answered.push(model.provider); message.content = [{ type: "text", text: "OWNED_SWITCH_OK" }]; }
 			} catch (error) {
 				message = { ...message, stopReason: "error", errorMessage: String(error) };

@@ -25,16 +25,21 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createPayloadStream, OWNED_PAYLOAD_STREAM, PAYLOAD_ADMISSION } from "./provider-payload-stream.ts";
+import { setTimeout as yieldForQueue } from "node:timers/promises";
+import { createPayloadStream, OWNED_PAYLOAD_STREAM } from "./provider-payload-stream.ts";
 import { completeCommandArguments } from "./command-completions.ts";
 import { recoveryProjectionSupported } from "./recovery-session.ts";
 import { createRecoveryArchives, RECOVERY_DETAIL } from "./recovery-archive.ts";
 import { recoveryTools, RECOVERY_TOOL_NAMES } from "./recovery-tools.ts";
-import { prepareNativeRecovery, recoveryBudget, guardRecoveryCommit, RecoveryRetryGate, recoveryOutputTokenLimit } from "./recovery-compaction.ts";
+import { attemptType, refusedType, flightType, openAttempt, linkedPools, parseSummaryRole, roleRoutes, sparePools, type SummaryRole } from "./summary-role.ts";
+import { addUsage, planRetained, joinedThreshold, codexSummaryHttp, terminalQuotaError, compactOnRoute, hasLocalIndex, keepPendingTogether, restoreIndexedHistory, semanticKey, smallerBatchScale, CheckpointTextLimit, SerializedRequestLimit, ServiceRefusal, SummaryRefusal, summaryEndpoint, summaryFits, summaryShape } from "./recovery-semantic.ts";
+import { delayRoute, guardRecoveryCommit, hasLocalAbort, RecoveryRetryGate, recoveryProjectionKey, recoveryOutputTokenLimit, stopType, summaryStopped } from "./recovery-guard.ts";
+import { createDestinationHandoff, recoveryRouteKey } from "./recovery-handoff.ts";
+import { copyForDestination } from "./recovery-window.ts";
 import { recoveryProviderAPI, hasRecoveryAdmission, type RecoveryProviderCoverage } from "./recovery-provider.ts";
 import { mutateProxyAuth, mutateProxyAuthAsync } from "./auth-file-transaction.ts";
 import { registerGoogleConnection } from "./google-connect.ts";
-import { mergeStateDeltas, mutateStateFile } from "./state-file-transaction.ts";
+import { mergeStateDeltas, mutateStateFile, sharedRouteVeto } from "./state-file-transaction.ts";
 import { normalizeModelPins, persistModelPin, validModelPinScope } from "./model-pins.ts";
 import { assertOpenAIChatGPTConfiguration, cloneOpenAIChatGPTProvider, isOpenAIChatGPTCredential, OPENAI_CHATGPT_URL, supportsOpenAIChatGPT } from "./openai-chatgpt.ts";
 import { mutateConfigFile } from "./config-file-transaction.ts";
@@ -65,6 +70,7 @@ import {
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { Readable } from "node:stream";
+import { finished, pipeline } from "node:stream/promises";
 import { dirname, join } from "node:path";
 import { getModel as getHostModel, isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -83,12 +89,14 @@ import {
 	admitRequest,
 	dropOwnLoopbackPublications,
 	parseProxyPath,
+	needsChildFacingApiKey,
 	placeholderKeyFor,
 	preservedModelOverrides,
 	proxyFamilyFor,
 	publishedRouteFor,
 	shapeUpstreamRequest,
 	shapeOpenAIChatGPTPayload,
+	UPSTREAM_BASE,
 	type ProxyFamily,
 	type ProxyRoute,
 } from "./slot-proxy.ts";
@@ -122,6 +130,8 @@ import {
 } from "./provider-priority.ts";
 import {
 	classifyRouteAttempt,
+	isUnknownProxySlot,
+	htmlErrorSummary,
 	rankAutomaticRouteCandidates,
 	type RouteAttemptFact,
 	type RouteDecision,
@@ -499,13 +509,7 @@ type ProviderFailoverConfig = {
 	// defaults; an object overrides individual thresholds; `false` disables the guard entirely.
 	contextGuard?: boolean | Partial<ContextGuardSettings>;
 	recoverLargeContext?: boolean;
-	// After an AUTOMATIC compaction, carry the task on instead of stopping and waiting for the
-	// user to type "продовжуй". Pi already has the machinery: `_runAutoCompaction` ends with
-	// `return this.agent.hasQueuedMessages()`, and the run loop turns a `true` there into
-	// `agent.continue()`. Pi uses that on the overflow path but queues nothing on the threshold
-	// path, so a threshold compaction otherwise ends the run. This is enabled by default for
-	// run-to-completion; another extension (for example pi-goal) may own continuation, in which
-	// case set this explicitly to false to avoid competing follow-ups.
+	// Extra wake after automatic compaction or the optional context guard.
 	continueAfterCompaction?: boolean;
 	preserveInterruptedContext?: boolean;
 	// When the active account is rate-limited/cooling/invalid and Pi needs to compact
@@ -514,6 +518,7 @@ type ProviderFailoverConfig = {
 	// attempt fails, CANCEL — never fall through to Pi's unbounded default on the spent
 	// account (that is the infinite "Compacting context…" spinner). Default: true.
 	routeCompactionToHealthyAccount?: boolean;
+	semanticSummary?: unknown;
 	// Upper bound for one routed compaction attempt. 0/absent ⇒ built-in default.
 	compactionWatchdogMs?: number;
 	// When a resumed turn wedges (silent past stuckWatchdogMs with no tool running), auto-cancel
@@ -601,6 +606,7 @@ type RuntimeConfig = Required<
 	openaiCodexAliases: OpenAICodexAliasConfig[];
 	anthropicOAuthAliases: AnthropicOAuthAliasConfig[];
 	contextGuard: ContextGuardSettings;
+	semanticSummary?: SummaryRole | null;
 	/** Source-preserving emergency recovery, separate from proactive elision. */
 	recoverLargeContext: boolean;
 	codexResetCredits: CodexResetCreditsMode;
@@ -624,6 +630,8 @@ type ProviderFailoverState = {
 	/** A real inference refusal, separate from quota metadata and our capped recheck time. */
 	limitRefusalByProvider?: Record<string, LimitRefusalEvidence>;
 	exhaustedUntilByProvider?: Record<string, number>;
+	/** Payment refusal qualifier. Never outlives its ordinary account cooldown. */
+	balanceUntilByProvider?: Record<string, number>;
 	exhaustedUntilByModel?: Record<string, number>;
 	lastProbeAtByProvider?: Record<string, number>;
 	invalidatedByProvider?: Record<string, InvalidationRecord>;
@@ -1136,7 +1144,7 @@ const ANTI_PINGPONG_MS = 60 * 1000; // don't switch straight back to the account
 // Bumped on every release. Printed at startup and in `/multi-account status` so you can verify
 // which version Pi actually loaded (a running Pi keeps the version it started with — /login and
 // /reload do NOT reload extension code; only a full restart does).
-const VERSION = "1.29.0";
+const VERSION = "1.30.1";
 function sourceFingerprint(): string {
 	try {
 		const root = dirname(fileURLToPath(import.meta.url));
@@ -1199,6 +1207,8 @@ const STUCK_REMINDER_MS = 120 * 1000; // re-surface the stuck notice this often 
 // take more than 2–3 minutes; the old 150s cap aborted a live summary and then handed
 // compaction to the spent account, which is how "Compacting context…" never ended.
 const COMPACTION_WATCHDOG_MS = 8 * 60 * 1000;
+// A per-stream watchdog alone restarts on every part, retry and update.
+const AUTOMATIC_CODEX_BUDGET_MS = 4 * 60 * 1000;
 // How many accounts a single routed compaction may actually ask.
 //
 // The candidate list is the whole rotation, which on a fully-populated machine is nine accounts
@@ -2006,6 +2016,7 @@ function normalizeConfig(raw: ProviderFailoverConfig): RuntimeConfig {
 		recoverLargeContext: raw.recoverLargeContext === undefined || raw.recoverLargeContext === true,
 		continueAfterCompaction: raw.continueAfterCompaction ?? true,
 		preserveInterruptedContext: raw.preserveInterruptedContext ?? true,
+		semanticSummary: parseSummaryRole(raw.semanticSummary),
 		routeCompactionToHealthyAccount:
 			raw.routeCompactionToHealthyAccount ?? true,
 		autoRecoverStuck: raw.autoRecoverStuck ?? true,
@@ -3077,7 +3088,8 @@ function registerAnthropicSlot(
 	// each thread, so a failover to another slot starts a new thread.
 	const threads = baseUrl.includes("api.anthropic.com");
 	const models = modelIds.map((m) => {
-		const model = anthropicModelDef(m, id, hostModels?.get(m));
+		// Pin each model to the provider URL, including loopback before session_start.
+		const model = { ...anthropicModelDef(m, id, hostModels?.get(m)), baseUrl };
 		return threads ? { ...model, compat: { ...model.compat, supportsMessageThreads: model.compat?.supportsMessageThreads ?? true } } : model;
 	});
 	pi.registerProvider(id, {
@@ -4187,7 +4199,14 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		relinquish: () => void;
 		handleRequest: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 	};
+	// One POST, not an authentication mechanism. Never persist or forward
+	// the local correlation id or treat a proxy-generated 5xx as upstream.
+	type SummaryTicket = {
+		permit: (slot: string, url: string, headers: Record<string, string>, body: Buffer) => boolean;
+		status?: number;
+	};
 	type SharedProxyCoordinator = {
+		summaries?: Map<string, SummaryTicket>;
 		members: Map<object, SharedProxyMember>;
 		// Every published slot stays routable when its discovering root exits first.
 		routes: Map<string, ProxyRoute>;
@@ -4226,9 +4245,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	const sessionInstanceId = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
 	let config = loadConfig();
 	let recoveryContext: any;
-	let recoveryTarget: string | undefined;
 	let recoveryController: AbortController | undefined;
 	let recoveryProvisional: string | undefined;
+	let summaryCut: { controller: AbortController; epoch: number } | undefined;
 	const recoveryRetryGate = new RecoveryRetryGate();
 	const recoveryProviders = new Map<string, RecoveryProviderCoverage>();
 	const recoverySourceWindows = new Map<string, number>();
@@ -4238,23 +4257,37 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	});
 	const recoveryEnabled = (ctx: any) => config.recoverLargeContext && recoveryProjectionSupported &&
 		typeof ctx?.sessionManager?.buildSessionProjection === "function";
-	const activateRecoveryTools = () => {
-		if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function")
-			pi.setActiveTools([...new Set([...pi.getActiveTools(), ...RECOVERY_TOOL_NAMES])]);
-	};
-	const rejectOversizedRecoveryPayload = (payload: unknown, model: any, options: any) => {
-		if (!automaticFailoverEnabled() || (options?.sessionId && options.sessionId !== recoveryContext?.sessionManager?.getSessionId())) return;
-		options?.signal?.throwIfAborted();
-		if (!recoveryEnabled(recoveryContext) || `${model?.provider}/${model?.id}` !== recoveryTarget) return;
-		const limit = recoveryBudget(model).inputBytes;
-		if (Buffer.byteLength(JSON.stringify(payload)) > limit) {
-			// Recognized by the native overflow lifecycle: no second scheduler or
-			// synthetic user task. The native host owns compact-and-retry once.
-			throw new Error("maximum context length exceeded: multi-account destination admission rejected the oversized payload before dispatch");
-		}
-	};
+	const handoff = createDestinationHandoff(pi, (ctx, model) => automaticFailoverEnabled() && recoveryEnabled(ctx) &&
+		!!model?.provider && !isFailoverExempt(model.provider) && !isCursorProviderId(model.provider) &&
+		hasRecoveryAdmission(ctx.modelRegistry, model, recoveryProviders), () => chainEpoch, checkSummaryBackoff);
 	if (recoveryProjectionSupported) {
-		pi = recoveryProviderAPI(pi, rejectOversizedRecoveryPayload, recoveryProviders);
+		pi = recoveryProviderAPI(pi, handoff.bind, recoveryProviders, (model, options, context) => {
+			// Native compact() has its own request id and composed deadline
+			// signal. Check that request in isolation. The host only forwards
+			// the error string; never associate a "last response" by timing.
+			if (model.api !== "openai-codex-responses" || options.cacheRetention !== "none" || !options.signal ||
+				!options.sessionId || options.onResponse || options.onProviderStreamEvent ||
+				context?.messages?.length !== 2 || context.messages[0]?.role !== "system" || context.messages[1]?.role !== "user" ||
+				!context.messages[0].content?.startsWith?.("You are a context summarization assistant.") ||
+				!compactionObservation?.signal || compactionObservation.signal.aborted || !handoff.managed(recoveryContext) ||
+				options.sessionId === recoveryContext.sessionManager.getSessionId() || recoveryRouteKey(model) !== recoveryRouteKey(recoveryContext.model)) return;
+			const owner = compactionObservation;
+			return Object.assign(codexSummaryHttp(options.signal, options.fetch, options.maxRetries > 0 ? "adapter-retry" : "ordinary"), {
+				terminalQuotaError,
+				note(until: number, error: string) {
+					if (owner !== compactionObservation || owner.signal?.aborted || sessionClosed || !automaticFailoverEnabled()) return error;
+					// Whole UTC seconds (up, never down); no standalone three-digit
+					// substring that Pi could mistake for a retryable HTTP code.
+					const retryAt = Math.ceil(until / 1000) * 1000;
+					const notes = owner.quotaNotes ??= new Map();
+					const text = error + " [quota recheck: " + new Date(retryAt).toUTCString() + "]";
+					const key = nativeQuotaKey(model, text);
+					if (notes.size >= 64 && !notes.has(key)) return error;
+					notes.set(key, { error, retryAt });
+					return text;
+				},
+			});
+		});
 		if (typeof pi.registerTool === "function") for (const tool of recoveryTools(ctx => {
 			recoveryContext = ctx;
 			return archives;
@@ -4386,6 +4419,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			([provider, until]) => [provider, clampCooldownUntil(until)],
 		),
 	);
+	const balanceUntilByProvider = new Map<string, number>(
+		Object.entries(persistedState.balanceUntilByProvider ?? {}).filter(([p, until]) =>
+			Number.isSafeInteger(until) && until > Date.now() && exhaustedUntilByProvider.has(p)),
+	);
 	const exhaustedUntilByModel = new Map<string, number>(
 		Object.entries(persistedState.exhaustedUntilByModel ?? {}),
 	);
@@ -4420,13 +4457,14 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// Response headers arrive before the final assistant message. Keep their cooldown hints, but
 	// never switch accounts from that early hook: Pi may still be retrying the same HTTP request.
 	const responseCooldownHints = new Map<string, number>();
-	// The HTTP refusal (429/402) bound to the request that received it, with its own Retry-After.
-	let unmanagedRefusal: { model: ModelRef; epoch: number; status: number; at: number; retryAt?: number } | undefined;
+	// Only the latest foreground response can explain its final assistant error.
+	// Unmetered 429/402s also carry their own Retry-After.
+	let foregroundRefusal: { model: ModelRef; epoch: number; status: number; at: number; retryAt?: number } | undefined;
 	// A refusal sets a fixed, session-only deadline from the moment it arrived: the attributable
 	// Retry-After in full, or transientCooldownMs. A new prompt neither shortens nor restarts it.
 	// Within the task that was refused, the provider also stays out of automatic reselection after
 	// the deadline. Nothing here is persisted.
-	const unmanagedLimitBackoffs = new Map<string, { until: number; hinted: boolean; refusedThisTask: boolean; cause?: string }>();
+	const unmanagedLimitBackoffs = new Map<string, { until: number; hinted: boolean; refusedThisTask: boolean; refusedModel?: string; cause?: string }>();
 	const activeCooldownFailureByProvider = new Map<string, string>();
 	let deferredUnmanagedModel: { provider: string; id: string } | undefined;
 	// The exact failed turn a 402 in-flight retry belongs to. Session-local and never persisted:
@@ -4615,6 +4653,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// Pi resets its retry budget on a successful assistant response or settlement.
 	let supervisedRetryAttempts = 0;
 	const refreshedClaudeSlots = new Set<string>();
+	let settleSwitch: { record: SwitchRecord; epoch: number; deferredThreshold?: boolean } | undefined;
+	const HANDOFF_MESSAGE = "multi-account:handoff";
+	const RETRY_MESSAGE = "multi-account:provider-retry";
+	const settledRetry = `${TRANSIENT_PENDING_PREFIX} provider request failed after host processing`;
 	// Number of auto-continuations issued for the CURRENT task. Crucially this is NOT
 	// reset by the self-triggered re-prompts failover issues (only by a genuine new user
 	// prompt — see before_agent_start), so config.maxAutoContinuesPerPrompt actually bounds
@@ -4652,7 +4694,34 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	 * and abandons itself the moment it changes, so one stop is enough.
 	 */
 	let chainEpoch = 0;
+	let recoveryGoalId: string | undefined;
+
+	// Registered slash commands bypass Pi's input hook. Bind only work started under an
+	// active Goal, so an old pause on this branch cannot block a new ordinary prompt.
+	function activeGoal(ctx: any): { id: string; waiting?: { usageLimit?: unknown } } | undefined {
+		const branch = sessionBranch(ctx) ?? [];
+		for (let i = branch.length - 1; i >= 0; --i) {
+			const entry = branch[i];
+			if (entry?.type !== "custom" || entry.customType !== "goal-state") continue;
+			const goal = entry.data?.goal;
+			return goal?.status === "active" && typeof goal.id === "string" ? goal : undefined;
+		}
+		return undefined;
+	}
+
+	function recoveryStillOwned(ctx: any): boolean {
+		if (recoveryGoalId === undefined) return true;
+		const goal = activeGoal(ctx);
+		// Goal's opt-in usage wait is bound to a provider/model. Switching under
+		// it cancels that wait. Ordinary provider-error waits still allow recovery.
+		if (goal?.id === recoveryGoalId && !goal.waiting?.usageLimit) return true;
+		// As for an explicit stop, retire both the sleeping timer and escaped callbacks.
+		claimUserControl(goal?.waiting?.usageLimit ? "goal owns usage wait" : "goal paused, ended or replaced");
+		userAbortedChain = true;
+		return false;
+	}
 	let pendingWakeTimer: ReturnType<typeof setTimeout> | undefined;
+	let detachTurnCheck: (() => void) | undefined;
 	let queuedInputWakeTimer: ReturnType<typeof setTimeout> | undefined;
 	let usageStatusTimer: ReturnType<typeof setInterval> | undefined;
 	/** Cheap repaint of already-fetched data. Separate from the network refresh timer: Pi wipes
@@ -4668,6 +4737,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				reason: string;
 				since: number;
 				retryAt?: number;
+				batch?: RetryBatch;
 				mode: PendingResumeMode;
 			}
 		| undefined;
@@ -4729,6 +4799,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 
 	const queuedUserInputs: Array<{ text: string; images?: any[] }> = [];
 	let continuationDispatchedForAgentTurn = false; // avoid agent_end double-dispatch after message_end failover
+	// Older Pi releases don't mark a pre-response checkpoint. The next
+	// assistant dispatch after a tool call belongs to the active loop, not us.
+	let awaitingToolResponse = false;
 	let userAbortedChain = false; // user pressed Esc → stop auto-continuing until a new prompt
 	let lastLeftProvider: string | undefined; // account we just failed away from (anti-ping-pong)
 	let lastLeftAt = 0;
@@ -4779,9 +4852,14 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// (auto-continue paused) stays in effect once tripped.
 	let recoveryFailures = 0;
 	let breakerOpenUntil = 0;
-	// Pi owns a separate agent-level retry loop (`retry.maxRetries`, default 3). Remember the
-	// transient route across those low-level attempts so recovery remains bounded without
-	// mistaking a transport/server failure for quota exhaustion or switching providers.
+	// Pi can perform multiple low-level runs, including an abortable retry sleep,
+	// before one settlement. A failed attempt is evidence, NOT a timer request.
+	type RetryBatch = {
+		epoch: number; session: string; file?: string; route: string; goal?: string;
+		model: { provider: string; id: string }; message: any; entryId?: string;
+		delay: number; resumed: boolean; cursorStall: boolean;
+	};
+	let retryBatch: RetryBatch | undefined;
 	let transientFailureStreak:
 		| { route: ModelRef; count: number }
 		| undefined;
@@ -4965,6 +5043,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		if (drift || why === "session_start") {
 			logEvent("pi_contract_checked", {
 				why,
+				forcedRefresh: forcedRefreshPath(ctx),
 				checked: verdicts.map((verdict) => verdict.file),
 				problems: verdicts.flatMap((verdict) => verdict.problems),
 				// Named on every logged check: after an upgrade these are the rows to re-verify by
@@ -5030,6 +5109,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			exhaustedUntilByProvider: Object.fromEntries(
 				exhaustedUntilByProvider.entries(),
 			),
+			balanceUntilByProvider: Object.fromEntries([...balanceUntilByProvider].filter(([p, until]) =>
+				until > Date.now() && exhaustedUntilByProvider.has(p))),
 			exhaustedUntilByModel: Object.fromEntries(
 				exhaustedUntilByModel.entries(),
 			),
@@ -5055,7 +5136,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				// An explicit reset can clear a cooldown another session wrote after our last read.
 				if (options.resetProviderCooldowns) {
 					const provider = options.resetProviderCooldowns;
-					for (const map of [next.exhaustedUntilByProvider, next.limitRefusalByProvider, next.usageUntrustedUntilByProvider]) {
+					for (const map of [next.exhaustedUntilByProvider, next.balanceUntilByProvider, next.limitRefusalByProvider, next.usageUntrustedUntilByProvider]) {
 						if (map) delete map[provider];
 					}
 					const modelCooldowns = next.exhaustedUntilByModel ?? {};
@@ -5138,6 +5219,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			const adopted: Array<[Map<string, any>, Array<[string, any]>]> = [];
 			for (const [map, field] of [
 				[exhaustedUntilByProvider, "exhaustedUntilByProvider"],
+				[balanceUntilByProvider, "balanceUntilByProvider"],
 				[exhaustedUntilByModel, "exhaustedUntilByModel"],
 				[invalidatedByProvider, "invalidatedByProvider"],
 				[usageUntrustedUntilByProvider, "usageUntrustedUntilByProvider"],
@@ -5204,8 +5286,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		if (changed) persist();
 	}
 
-	function markInvalid(provider: string, reason: string) {
-		const entry = readAuthFile()[provider];
+	function markInvalid(provider: string, reason: string, entry = readAuthFile()[provider]) {
 		const tokenHash = entry ? (credentialHash(entry) ?? "") : "";
 		invalidatedByProvider.set(provider, {
 			tokenHash,
@@ -5238,10 +5319,29 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		| { status: "transient"; error: string }
 		| { status: "unsupported" };
 
+	function forcedRefreshPath(ctx: any) {
+		const registry = ctx?.modelRegistry;
+		if (typeof registry?.authStorage?.forceRefreshProvider === "function" ||
+			typeof registry?.authStorage?.modify === "function") return "host";
+		// The public registry facade does not expose Pi's credential store. A
+		// deliberately exposed but read-only store is not permission to bypass it.
+		if (!registry || "authStorage" in registry || subagentChild || !authFileIsWritable()) return "unsupported";
+		return config.childProxy || slotProxyCoordinator?.server?.listening ? "proxy-sidecar-only" : "file";
+	}
+
+	function servesPrivateSlot(provider: string): boolean {
+		if (!needsChildFacingApiKey(provider) || sessionClosed || subagentChild) return false;
+		const coordinator = slotProxyCoordinator;
+		if (coordinator?.server?.listening) {
+			return coordinator.handlerOwner === activationOwner && coordinator.routes.has(provider);
+		}
+		return !!slotProxyServer?.listening && slotProxyRoutes.has(provider);
+	}
+
 	/**
 	 * Pi normally refreshes OAuth only after the local expiry timestamp. Providers can revoke an
 	 * access token earlier, leaving Pi stuck on a token that looks locally valid. On that explicit
-	 * provider verdict, force one refresh immediately and persist it through Pi's AuthStorage.
+	 * provider verdict, force one refresh and persist it under the Pi-compatible auth lock.
 	 */
 	const forcedRefreshes = new Map<string, Promise<ForcedRefreshResult>>();
 	async function forceRefreshProvider(ctx: any, provider: string): Promise<ForcedRefreshResult> {
@@ -5275,9 +5375,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// A writable file or a set() method is NOT a refresh transaction. Token-rotating
 		// exchanges must read, refresh and persist under one cross-process lock. Never
 		// spend the token first and fall back to a blind captured-credential write (#90).
-		// Never bypass an exposed store that lacks one. Pi >= 0.87 exposes no store at all; the
-		// transaction below takes Pi's auth.json lock itself, so only the file must be writable.
-		if (authStorage ? typeof authStorage.modify !== "function" : !authFileIsWritable()) {
+		const path = forcedRefreshPath(ctx);
+		const sidecarOnly = path === "proxy-sidecar-only" && needsChildFacingApiKey(provider);
+		if (path === "unsupported" || (sidecarOnly && (!servesPrivateSlot(provider) ||
+			!isChildFacingPlaceholderForSlot(readAuthFileRaw()[provider], provider)))) {
 			return { status: "unsupported" };
 		}
 
@@ -5298,6 +5399,12 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			const guardedStorage = {
 				modify: async (_provider: string, update: (stored: AuthEntry | undefined) => Promise<AuthEntry | undefined>) => {
 					await mutateProxyAuthAsync(AUTH_PATH, PROXY_OAUTH_PATH, async (auth, sidecar, ownedSignal) => {
+						// A public host auth lookup can only resolve the placeholder. The
+						// proxy owns the private OAuth blob, not the active login in auth.json.
+						if (sidecarOnly && (!servesPrivateSlot(provider) ||
+							!isChildFacingPlaceholderForSlot(auth[provider], provider) || sidecar[provider]?.type !== "oauth")) {
+							throw new Error("Proxy OAuth publication changed before refresh");
+						}
 						transactionSignal = ownedSignal;
 						const next = await update(auth[provider] as AuthEntry | undefined);
 						return {
@@ -5305,7 +5412,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 							sidecar: shadowedCredential ? { ...sidecar, [provider]: shadowedCredential } : sidecar,
 							changed: next !== undefined || shadowedCredential !== undefined,
 						};
-					}, "shadow", { signal });
+					}, sidecarOnly ? "sidecar" : "shadow", { signal });
 				},
 			};
 			const refreshed = await refreshAndPersistWithStorageLock({
@@ -5336,7 +5443,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			// A different credential ADOPTED under the lock is a legitimate newer login,
 			// not an identity violation by the exchange. Never fall through to set()/file writes.
 			if (
-				ownsSharedChildPublication() &&
+				!sidecarOnly && ownsSharedChildPublication() &&
 				needsAuthShadow(provider) &&
 				(isCursorProviderId(provider) || slotProxyPort !== undefined)
 			) {
@@ -5347,9 +5454,11 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			return { status: "refreshed" };
 		} catch (error) {
 			const text = error instanceof Error ? error.message : String(error);
+			// A refresh failure can include a private HTTP body. Other callers of
+			// this shared operation may persist their reason in rotation state.
 			return patternMatch(text, TERMINAL_REFRESH_ERROR_PATTERNS)
-				? { status: "terminal", error: text }
-				: { status: "transient", error: text };
+				? { status: "terminal", error: sidecarOnly ? "OAuth grant rejected" : text }
+				: { status: "transient", error: sidecarOnly ? "Proxy refresh unavailable" : text };
 		}
 	}
 
@@ -5473,6 +5582,22 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		}
 	}
 
+	function publishedOAuthSlot(provider: string): boolean {
+		return needsChildFacingApiKey(provider) && isChildFacingPlaceholderForSlot(readAuthFileRaw()[provider], provider);
+	}
+
+	// Catalog and usage bypass loopback. Apply the same expiry and rejection
+	// checks as the serving proxy instead of probing a stale token on every timer.
+	async function metadataCredential(ctx: any, provider: string, rejected?: AuthEntry): Promise<AuthEntry | undefined> {
+		if (!publishedOAuthSlot(provider)) {
+			if (rejected && (await forceRefreshProvider(ctx, provider)).status !== "refreshed") return undefined;
+			return readAuthFile()[provider];
+		}
+		const result = await credentialForProxy(provider, ctx, rejected);
+		if (!result.ok) throw new Error(result.message);
+		return result.credential;
+	}
+
 	async function fetchFreshCodexCatalog(
 		ctx: any,
 		provider: string,
@@ -5489,12 +5614,12 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				throw new CodexCatalogFetchError(`${provider} has no resolved host authentication`);
 			}
 		}
-		let entry = readAuthFile()[provider];
+		const entry = await metadataCredential(ctx, provider);
 		if (!entry) throw new CodexCatalogFetchError(`${provider} has no stored credential`);
-		const runFetch = () =>
-			fetchCodexModelCatalog(entry, { clientVersion: VERSION });
+		const runFetch = (credential: AuthEntry) =>
+			fetchCodexModelCatalog(credential, { clientVersion: VERSION });
 		try {
-			return await runFetch();
+			return await runFetch(entry);
 		} catch (error) {
 			if (
 				!(error instanceof CodexCatalogFetchError) ||
@@ -5503,11 +5628,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			) {
 				throw error;
 			}
-			const refreshed = await forceRefreshProvider(ctx, provider);
-			if (refreshed.status !== "refreshed") throw error;
-			entry = readAuthFile()[provider];
-			if (!entry) throw error;
-			return runFetch();
+			const fresh = await metadataCredential(ctx, provider, entry);
+			if (!fresh) throw error;
+			return runFetch(fresh);
 		}
 	}
 
@@ -5941,15 +6064,15 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		ctx: any,
 		provider: string,
 	): Promise<UsageSnapshot> {
-		let entry = readAuthFile()[provider];
+		const entry = await metadataCredential(ctx, provider);
 		if (!entry)
 			throw new UsageFetchError(`${provider} has no stored credential`);
-		const runFetch = () =>
-			fetchUsageSnapshot(provider, entry, {
-				credentialHash: credentialHash(entry),
+		const runFetch = (credential: AuthEntry) =>
+			fetchUsageSnapshot(provider, credential, {
+				credentialHash: credentialHash(credential),
 			});
 		try {
-			return await runFetch();
+			return await runFetch(entry);
 		} catch (error) {
 			if (
 				!(error instanceof UsageFetchError) ||
@@ -5957,11 +6080,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				!isRefreshable(provider)
 			)
 				throw error;
-			const refreshed = await forceRefreshProvider(ctx, provider);
-			if (refreshed.status !== "refreshed") throw error;
-			entry = readAuthFile()[provider];
-			if (!entry) throw error;
-			return runFetch();
+			const fresh = await metadataCredential(ctx, provider, entry);
+			if (!fresh) throw error;
+			return runFetch(fresh);
 		}
 	}
 
@@ -6206,7 +6327,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			changed = limitRefusalByProvider.delete(provider) || changed;
 			changed = exhaustedUntilByProvider.delete(provider) || changed;
 			if (modelId) changed = exhaustedUntilByModel.delete(ref(provider, modelId)) || changed;
-		} else if (hadAuthFailure && !limitRefusalByProvider.has(provider)) {
+		} else if (hadAuthFailure && !limitRefusalByProvider.has(provider) && !refusalBackoffActive(provider)) {
 			// Recover the auth-only bench, never an independent actual quota refusal.
 			changed = exhaustedUntilByProvider.delete(provider) || changed;
 		}
@@ -6384,8 +6505,15 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		);
 	}
 
+	// Quota headroom cannot certify a paid balance. A 402 qualifies only
+	// its existing, capped cooldown; never create a quota or a reset estimate.
+	function refusalUntil(provider: string): number {
+		const balance = balanceUntilByProvider.get(provider);
+		const until = Number.isSafeInteger(balance) ? Math.min(balance!, exhaustedUntilByProvider.get(provider) ?? 0) : 0;
+		return Math.max(limitRefusalByProvider.get(provider)?.retryAt ?? 0, until);
+	}
 	function refusalBackoffActive(provider: string, now = Date.now()): boolean {
-		return (limitRefusalByProvider.get(provider)?.retryAt ?? 0) > now;
+		return refusalUntil(provider) > now;
 	}
 
 	function providerRecoveryAt(
@@ -6417,7 +6545,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// Quota metadata (even a newer allowed:true) cannot erase an actual inference
 		// refusal during its retry backoff. The fence survives restart and sibling roots.
 		if (refusalBackoffActive(provider, now))
-			return Math.max(at, limitRefusalByProvider.get(provider)!.retryAt);
+			return Math.max(at, refusalUntil(provider));
 		const cached = usageByProvider.get(provider);
 		if (cached) {
 			const fresh = now - cached.fetchedAt < usageCacheTtl(provider);
@@ -6479,6 +6607,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		if (until <= now || !Number.isFinite(new Date(until).getTime())) return undefined;
 		const backoff = unmanagedLimitBackoffs.get(provider);
 		const failure = cause ?? (backoff && backoff.until === until ? backoff.cause ?? "rate or quota limit" :
+			(balanceUntilByProvider.get(provider) ?? 0) > now ? "payment required" :
 			limitRefusalByProvider.has(provider) ? "provider limit refusal" :
 			activeCooldownFailureByProvider.get(provider) ?? "previous cooldown (original cause unavailable)");
 		return `${provider}: ${failure}. Cooldown expires ${formatCooldownExpiry(until, now)}. Run /multi-account reset ${provider} to clear it.`;
@@ -6599,8 +6728,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		return Math.min(Math.max(...hintedCooldowns), MAX_LIVE_COOLDOWN_MS);
 	}
 
-	function providersSharingAccount(provider: string): string[] {
-		const auth = readAuthFile();
+	function providersSharingAccount(provider: string, auth = readAuthFile()): string[] {
 		const identity = auth[provider]
 			? accountIdentity(auth[provider])
 			: undefined;
@@ -6636,7 +6764,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		return usageFamily(provider) === "antigravity" || hasCheapAvailabilityProbe(provider);
 	}
 
-	function markExhausted(provider: string, cooldownMs: number) {
+	function markExhausted(provider: string, cooldownMs: number, payment = false) {
 		if (cooldownMs <= 0) return; // killed accounts are in invalidatedByProvider, not cooldowns
 		// This is the moment the account was last actually asked, and it is what the recheck
 		// ceiling is measured from. Without it the ceiling has no anchor and can never elapse.
@@ -6664,12 +6792,13 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				MAX_LIVE_COOLDOWN_MS,
 			);
 		for (const candidate of providersSharingAccount(provider)) {
+			if (payment) balanceUntilByProvider.set(candidate, Math.max(until, balanceUntilByProvider.get(candidate) ?? 0));
 			exhaustedUntilByProvider.set(
 				candidate,
 				Math.max(exhaustedUntilByProvider.get(candidate) ?? 0, until),
 			);
 		}
-		persist();
+		return persist().adopted;
 	}
 
 	function markModelExhausted(model: any, cooldownMs: number) {
@@ -7207,6 +7336,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		}
 		if (cooldownsCleared) persist();
 		clearReauthedInvalidations(auth);
+		// Login/logout can happen in a different terminal while this one remains alive.
+		// The transport must know the same slots the registry is about to offer.
+		syncServingRoutes(auth);
 		syncRegisteredSlots(auth, ctx);
 		// After the slots exist: learn the host's Codex model list, so a flagship that shipped
 		// with Pi (and not with this extension) is selectable and preferred on every slot.
@@ -7219,13 +7351,17 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		return true;
 	}
 
-	function activeFallbacks(): string[] {
-		const auth = readAuthFile();
-		const source = config.autoDiscover
+	function fallbackTargets(): readonly string[] {
+		return config.autoDiscover
 			? [...configuredFallbacks, ...rotation]
 			: configuredFallbacks.length > 0
 				? configuredFallbacks
 				: rotation;
+	}
+
+	function activeFallbacks(): string[] {
+		const auth = readAuthFile();
+		const source = fallbackTargets();
 		const result: string[] = [];
 		const seenTargets = new Set<string>();
 		const seenAccounts = new Set<string>();
@@ -7416,6 +7552,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			availableNowOnly?: boolean;
 			includeCurrent?: boolean;
 			manualRoundRobin?: boolean;
+			summaryTarget?: SummaryRole;
 			excludeProviders?: Set<string>;
 			/** Keep the source model's product tier across accounts and provider families. */
 			preserveQualityBand?: boolean;
@@ -7490,6 +7627,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				if (candidateBand === "apex") return false;
 				return !options.preserveQualityBand || !sourceBand || candidateBand === sourceBand;
 			});
+			// The optional role can narrow this set, never bypass exclusions,
+			// health checks, authentication or the apex/quality boundary.
+			const target = options.summaryTarget;
+			if (target) models = models.filter(m => m.provider === target.provider && m.id === target.model);
 			if (models.length === 0) continue;
 			// Prefer the newest model that is not itself on a MODEL-level cooldown (a genuine
 			// "model unavailable" error is the only sanctioned reason to fall to an older model).
@@ -7621,7 +7762,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	 * get moved off it a second later — into one honest sentence, and it also reserves the one
 	 * attempt that lets the user prove our bookkeeping wrong.
 	 */
-	function announceManualChoice(ctx: any) {
+	function announceManualChoice(ctx: any, alreadySelected = false) {
 		const model = ctx.model;
 		if (!model?.provider || !model?.id) return;
 		pinManualChoice(model.provider);
@@ -7630,6 +7771,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			ignoreCeiling: true,
 		});
 		const spent = until > now;
+		const selection = alreadySelected ? "already on" : "switched to";
 		// Quote the forecast AND the guarantee that limits it. The raw number alone — "cooling
 		// down, ~672h left" — reads as a four-week lockout, when the account is in fact re-asked
 		// within `maxRecheckIntervalMs` no matter what the forecast says. Someone reading only the
@@ -7637,8 +7779,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// picking up accounts that freed up, which is the opposite of what it does.
 		ctx.ui.notify(
 			spent
-				? `pi-multi-account: switched to ${model.provider}/${model.id} — its quota forecast still says spent (~${formatUntil(until)}), but a forecast is not a verdict: it is tried right now, and re-checked at least every ${formatDelay(config.maxRecheckIntervalMs)} regardless`
-				: `pi-multi-account: switched to ${model.provider}/${model.id}`,
+				? `pi-multi-account: ${selection} ${model.provider}/${model.id} — its quota forecast still says spent (~${formatUntil(until)}), but a forecast is not a verdict: it is tried right now, and re-checked at least every ${formatDelay(config.maxRecheckIntervalMs)} regardless`
+				: `pi-multi-account: ${selection} ${model.provider}/${model.id}`,
 			"info",
 		);
 	}
@@ -7664,7 +7806,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		const sourceWindow = recoverySourceWindows.get(sourceRef) ?? resolvedSource?.contextWindow;
 		if (Number.isFinite(sourceWindow)) recoverySourceWindows.set(sourceRef, sourceWindow);
 		const activationEpoch = chainEpoch;
-		const stale = () => sessionClosed || activationEpoch !== chainEpoch || (!options.manual && (userAbortedChain || ctx.signal?.aborted));
+		const stale = () => sessionClosed || activationEpoch !== chainEpoch ||
+			(!options.manual && (userAbortedChain || ctx.signal?.aborted || !recoveryStillOwned(ctx)));
 		// A switch the user asked for is not an automatic step: it is never refused, and it clears
 		// the governor, because a person choosing an account is the clearest possible signal that
 		// the session is under control again.
@@ -7681,12 +7824,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			if (!options.manual && unmanagedLimitBackoffs.get(fallback.provider)?.refusedThisTask) continue;
 			if (failedProviders.has(fallback.provider)) continue;
 			const to = ref(fallback.provider, fallback.id);
-			const needsRecoveryAdmission = !options.manual && recoveryEnabled(ctx) && (!Number.isFinite(sourceWindow) || !Number.isFinite(fallback.contextWindow) || fallback.contextWindow < sourceWindow || !!recoveryTarget);
+			const needsRecoveryAdmission = !options.manual && recoveryEnabled(ctx) && (!Number.isFinite(sourceWindow) || !Number.isFinite(fallback.contextWindow) || fallback.contextWindow < sourceWindow || handoff.pending());
 			if (needsRecoveryAdmission) {
 				try {
-					recoveryBudget(fallback);
-					if (isCursorProviderId(fallback.provider)) throw new Error("opaque_destination");
-					if (!hasRecoveryAdmission(ctx.modelRegistry, fallback, recoveryProviders)) throw new Error("missing_owned_admission");
+					if (!handoff.supports(ctx, fallback)) throw new Error("unsupported_destination");
 				} catch {
 					logEvent("source_recovery_route_unsupported", { provider: fallback.provider });
 					continue;
@@ -7701,6 +7842,16 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				markExhausted(fallback.provider, config.transientCooldownMs);
 				failedProviders.add(fallback.provider);
 				continue;
+			}
+			// A placeholder can pass setModel even with an expired private token.
+			// Validate before transferring work, not on a cold start with no source.
+			if (!options.manual && sourceModel?.provider && publishedOAuthSlot(fallback.provider)) {
+				const resolved = await credentialForProxy(fallback.provider, ctx);
+				if (stale()) return false;
+				if (!resolved.ok || !resolved.credential) {
+					failedProviders.add(fallback.provider);
+					continue;
+				}
 			}
 			let ok = true;
 			if (
@@ -7753,14 +7904,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			}
 			restoreDesiredThinking(ctx);
 			recoveryContext = ctx;
-			// An automatic chain keeps the guard armed. An explicit switch to a window that is not
-			// smaller must not inherit it: after a failed recovery on a small fallback, the guard
-			// otherwise capped the owner's chosen 1M model at the 262,144-byte recovery budget and
-			// rejected every request.
-			const smaller = !Number.isFinite(sourceWindow) || fallback.contextWindow < sourceWindow;
-			if (recoveryEnabled(ctx) && (smaller || (recoveryTarget && !options.manual))) {
-				recoveryTarget = `${fallback.provider}/${fallback.id}`;
-			} else if (options.manual) recoveryTarget = undefined;
+			handoff.begin(ctx, fallback);
 			applyOnlyActiveFilter(ctx, fallback.provider);
 			setLastProbe(fallback.provider);
 			if (options.armContinuation !== false) {
@@ -8044,11 +8188,13 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			const shouldWait = options.waitForQuotaRecovery
 				? config.resumeAfterAllAccountsRecover
 				: config.autoContinue;
-			if (
-				!options.manual &&
-				shouldWait &&
-				options.allowFailedRouteResume !== false
-			)
+			// A refused unmetered route cannot retry this task, but it may have been
+			// the last fallback after a compatible account went on cooldown. Use the
+			// wake's routing policy, including per-task refusal exclusions.
+			if (!options.manual && shouldWait && (options.allowFailedRouteResume !== false ||
+				(options.waitForQuotaRecovery && findFallbackModels(ctx, failedModel, {
+					preserveQualityBand: true, excludeProviders,
+				}).length > 0)))
 				setPendingContinuation(ctx, failedModel, reason, {
 					mode: options.waitForQuotaRecovery
 						? "quota-recovery"
@@ -8584,6 +8730,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// dies" failure we are trying to eliminate. Never let anything escape here.
 		try {
 			const ctx = watchdogCtx;
+			// A follow-up can be cancelled by Goal before the next agent_start.
+			if (!recoveryStillOwned(ctx)) return;
 			// A tool (build/test/long bash) running silently for minutes is NOT stuck. Never
 			// abort real work — just re-check later.
 			// Waiting on a Codex reset decision (possibly the user's answer) is not a wedge either.
@@ -8716,18 +8864,23 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 
 	// Negative evidence only: no new provider calls, account switch or summary replay.
 	function recordNativeQuota(model: RouteModelRef, error: unknown, retryAfterMs?: number, status?: number) {
-		if (!automaticFailoverEnabled() || compactionObservation?.quotaRecorded || isFailoverExempt(model.provider) ||
+		if (!automaticFailoverEnabled() || compactionObservation?.refusedAccounts?.has(model.provider) || isFailoverExempt(model.provider) ||
 			!classifyProvider(model.provider,config.qwenProvider) || typeof error !== 'string' || compactionAccessFailure(error)) return;
 		const code = status ?? Number(error.match(/\bHTTP(?:\/\d(?:\.\d)?)?\s+(\d{3})\b/i)?.[1] ?? error.match(/(?:^|:\s*)([45]\d\d)\b/)?.[1]);
 		if (Number.isFinite(code) ? code !== 429 : !/\bexceeded_current_quota_error\b/i.test(error)) return;
 		const now=Date.now();
 		const reported=Math.max(cooldownFromErrorText(error) ?? 0,retryAfterMs ?? 0);
 		const retryAt=now+Math.max(1000,Number.isSafeInteger(now+reported) && reported>0 ? reported : config.cooldownMs);
-		const prior=limitRefusalByProvider.get(model.provider);
-		if (compactionObservation) compactionObservation.quotaRecorded=true;
-		limitRefusalByProvider.set(model.provider,{observedAt:now,retryAt:Math.max(prior?.retryAt ?? 0,retryAt),
-			...(reported>0 && Number.isSafeInteger(now+reported) ? {reportedUntil:now+reported} : {})});
-		persist();
+		if (compactionObservation) (compactionObservation.refusedAccounts ??= new Set()).add(model.provider);
+		// One observed account, potentially several names. Never bench
+		// unrelated siblings just because they use the same model.
+		for (const provider of providersSharingAccount(model.provider)) {
+			if (usageFamily(provider) !== usageFamily(model.provider)) continue;
+			const prior = limitRefusalByProvider.get(provider);
+			limitRefusalByProvider.set(provider, { observedAt: now, retryAt: Math.max(prior?.retryAt ?? 0, retryAt),
+				...(reported > 0 && Number.isSafeInteger(now + reported) ? { reportedUntil: now + reported } : {}) });
+		}
+		return persist().adopted;
 	}
 
 	function trackedKimiStream(model:any, context:any, options:any = {}) {
@@ -8762,9 +8915,18 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		compactionUnfitUntil.set(provider, Date.now() + COMPACTION_UNFIT_MS);
 	}
 
-	function compactionCandidates(ctx: any): any[] {
+	// Other sessions publish refusals without causing an event in this one.
+	// Check aliases against one auth snapshot; a clean disk cannot lift a local ban.
+	function summaryVeto(auth = readAuthFile()) {
+		const now = Date.now(), veto = sharedRouteVeto(STATE_PATH, STATE_VERSION, now);
+		return ({ provider, id }: RouteModelRef) => providersSharingAccount(provider, auth).some(alias =>
+			usageFamily(alias) === usageFamily(provider) && (veto(alias, id) || refusalBackoffActive(alias, now)));
+	}
+
+	function compactionCandidates(ctx: any, summaryTarget?: SummaryRole): any[] {
 		const now = Date.now();
 		return findFallbackModels(ctx, ctx.model, {
+			summaryTarget,
 			availableNowOnly: true,
 			includeCurrent: false,
 		}).filter(
@@ -8793,67 +8955,601 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		return ids;
 	}
 
-	async function runSourceRecovery(event: any, ctx: any): Promise<any> {
-		const model = isCurrentModelReady(ctx) && !isCursorProviderId(ctx.model?.provider ?? "")
-			? ctx.model : config.routeCompactionToHealthyAccount ? compactionCandidates(ctx)[0] : undefined;
-		if (!model || typeof ctx.modelRegistry?.streamSimple !== "function")
-			return compactionCancelled("source recovery needs an available native summarizer; original history retained");
-		if (event?.reason !== "manual" && recoveryRetryGate.paused(ctx.sessionManager, model))
-			return compactionCancelled("source recovery paused after a failed automatic summary on this model; original history retained. A different summarizing model or manual /compact can start a new bounded attempt");
-		if (recoveryController) return compactionCancelled("source recovery already running");
+	function nativeQuotaKey(model: RouteModelRef, text: string) {
+		return JSON.stringify([model.provider, model.id, text]);
+	}
+
+	// The host supplies the failed physical model. A diagnostic alone
+	// carries no authority: recover only our own already-validated rejection
+	// on this operation and route. Never parse a deadline out of prose.
+	function nativeSummaryRefusal(model: RouteModelRef, message: string) {
+		const parts = /^((?:Turn prefix )?Summarization failed: )(.+)$/is.exec(message);
+		const note = parts && compactionObservation?.quotaNotes?.get(nativeQuotaKey(model, parts[2]));
+		return note && parts ? summaryRefusal(model, parts[1] + note.error, note.retryAt) : summaryRefusal(model, message);
+	}
+
+	// Only verified quota/balance and context refusals can change the route.
+	function summaryRefusal(model: RouteModelRef, errorMessage: string, retryAt?: number, published?: (status: 402 | 429) => void) {
+		const error = /^(?:Turn prefix )?Summarization failed: (.+)$/is.exec(errorMessage)?.[1];
+		if (!error || compactionAccessFailure(error)) return;
+		// Codex's SSE adapter turns a structured 429 into this message, without
+		// the status. Accept that exact envelope only on the matching family.
+		const codexLimit = usageFamily(model.provider) === "codex" &&
+			/^(?:Error:\s*)?You have hit your ChatGPT usage limit(?: \([^()\r\n]{1,64} plan\))?\.(?: Try again in ~\d+ min\.)?(?:\r?\nWebSocket error)?$/i.test(error.trim());
+		const code = codexLimit ? "429" : /^(?:Error:\s*)?(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?(402|429)\b/i.exec(error)?.[1];
+		if (/in_flight_budget_exhausted/i.test(error)) return;
+		if (code) {
+			if (classifyProvider(model.provider, config.qwenProvider)) {
+				if (code === "429") {
+					const receipt = compactionObservation?.refusal;
+					const retryAfterMs = retryAt !== undefined ? Math.max(1, retryAt - Date.now()) :
+						receipt?.model.provider === model.provider && receipt.model.id === model.id ? receipt.retryAfterMs : undefined;
+					if (recordNativeQuota(model, error, retryAfterMs, 429)) published?.(429);
+				} else {
+					if (compactionObservation) (compactionObservation.refusedAccounts ??= new Set()).add(model.provider);
+					if (markExhausted(model.provider, config.cooldownMs, true)) published?.(402);
+				}
+			} else {
+				const prior = unmanagedLimitBackoffs.get(model.provider);
+				const until = Date.now() + Math.max(config.transientCooldownMs, cooldownFromErrorText(error) ?? 0);
+				unmanagedLimitBackoffs.set(model.provider, { until: Math.max(until, prior?.until ?? 0), hinted: !!prior?.hinted,
+					refusedThisTask: true, refusedModel: model.id });
+			}
+		} else if (!isContextOverflowError(error)) return;
+		return code ?? "context";
+	}
+
+	// Stock can follow a veto with either an overflow on the same transcript
+	// or a perfectly fitting work request. Neither constitutes a new intent.
+	const failedSummaryRuns = new WeakSet<AbortSignal>();
+	// A failed local preflight is terminal even during Pi's second
+	// pressure check after agent_end, when ctx.signal has disappeared.
+	let localSummaryStop: AbortSignal | undefined;
+	function holdFailedSummary(ctx: any, event: any, uncertain = true) {
+		if (event.signal?.aborted || !handoff.managed(ctx) || ctx.model.api !== "openai-codex-responses") return;
+		if (event.reason !== "manual" && ctx.signal && checkpoint?.run === ctx.signal) {
+			failedSummaryRuns.add(ctx.signal);
+			if (!handoff.active(ctx)) handoff.begin(ctx, ctx.model);
+		}
+		// A different summarizer on the next overflow is still a replay.
+		// Reuse the branch-local veto; never store provider text or auth.
+		// Keep the existing permanent marker on an observed ambiguous
+		// failure too. Older readers don't recognize an in-flight guard.
+		if (uncertain && !openAttempt(ctx.sessionManager.getBranch(), semanticKey, false)) pi.appendEntry(attemptType, {});
+	}
+
+	// On a host with in-operation recovery, a healthy route keeps the complete
+	// native lifecycle (including its own retry policy and failure callbacks).
+	function nativeSummaryRecovery(event: any, ctx: any) {
+		const model = ctx.model;
+		if (!recoveryEnabled(ctx) || !config.routeCompactionToHealthyAccount || !isAccountChatModel(model) ||
+			typeof ctx.modelRegistry?.streamSimple !== "function" || !event.signal || typeof event.registerNativeRecovery !== "function") return;
+		const epoch = chainEpoch, owner = compactionObservation?.owner;
+		const key = recoveryProjectionKey(ctx.sessionManager);
+		event.registerNativeRecovery(async ({ requestModel, errorMessage }: { requestModel: RouteModelRef; errorMessage: string }) => {
+			if (!owner || owner !== compactionObservation?.owner || sessionClosed || event.signal.aborted ||
+				epoch !== chainEpoch || !automaticFailoverEnabled() || !recoveryEnabled(ctx) || !config.routeCompactionToHealthyAccount ||
+				model.provider !== requestModel.provider || model.id !== requestModel.id || recoveryRouteKey(model) !== recoveryRouteKey(ctx.model) ||
+				isFailoverExempt(model.provider) || key !== recoveryProjectionKey(ctx.sessionManager)) return;
+			const refusal = nativeSummaryRefusal(model, errorMessage);
+			const prefix = /^Turn prefix /i.test(errorMessage);
+			if (prefix && compactionObservation.nativeSplit && handoff.managed(ctx) && model.api === "openai-codex-responses") {
+				// Pi already accepted the history before asking for this prefix.
+				// Keep the cooldown, but never submit that history a second time.
+				holdFailedSummary(ctx, event);
+				pauseCompactionForAccessFailure(errorMessage, ctx);
+				return;
+			}
+			if (refusal) return (await routePiSummary(event, ctx, { refusal, prefix }))?.compaction;
+			if (/^(?:Turn prefix )?Summarization failed:/i.test(errorMessage)) {
+				holdFailedSummary(ctx, event);
+				pauseCompactionForAccessFailure(errorMessage, ctx);
+			}
+		});
+	}
+
+	function priorSummaryBoundary(p: any, ctx: any) {
+		return recoveryRetryGate.priorBoundary(ctx.sessionManager, ctx.model,
+			p?.isSplitTurn && p.turnPrefixMessages?.at(-1)?.role === "toolResult" ? p.firstKeptEntryId : undefined);
+	}
+
+	function directCodexSummary(model: any) {
+		return model.api === "openai-codex-responses" && usageFamily(model.provider) === "codex" &&
+			model.baseUrl?.replace(/\/+$/, "") === UPSTREAM_BASE.codex;
+	}
+
+	function proxiedCodexSummary(model: any) {
+		return model.api === "openai-codex-responses" && proxyFamilyOf(model.provider) === "codex" &&
+			typeof slotProxyPort === "number" && model.baseUrl === publishedRouteFor(slotProxyPort, model.provider);
+	}
+	function guardedCodexSummary(model: any) {
+		return directCodexSummary(model) || proxiedCodexSummary(model);
+	}
+
+	function ownsCodexCompaction(model: any) {
+		return !!options.codexCompaction && /^openai-codex(?:-account-[1-9]\d*)?$/.test(model?.provider ?? "") &&
+			model?.api === "openai-codex-responses";
+	}
+
+	async function delegateCodexCompaction(event: any, ctx: any) {
+		// This is the sole owner for opted-in Codex work. Never leak a throw/undefined
+		// through safeOn: Pi would silently run its untimed default compactor.
+		try {
+			if (event.signal?.aborted || sessionClosed) return compactionCancelled("compaction aborted");
+			if (queuedUserInputs.length > 0) {
+				const flushDelay = nextModelAvailabilityDelayMs(ctx);
+				if (flushDelay !== undefined && flushDelay <= QUEUE_FLUSH_SOON_MS)
+					return compactionCancelled("compaction cancelled: failover queue must flush");
+			}
+			const owned = await options.codexCompaction!(event, ctx);
+			if (event.signal?.aborted || sessionClosed || (owned && "cancel" in owned && owned.cancel)) return compactionCancelled("compaction aborted");
+			if (owned && "compaction" in owned && owned.compaction?.summary?.trim()
+				&& Number.isFinite(owned.compaction.tokensBefore) && owned.compaction.tokensBefore >= 0
+				&& owned.compaction.firstKeptEntryId === event.preparation?.firstKeptEntryId)
+				return owned;
+			return compactionCancelled("Codex compaction delegate returned no valid result");
+		} catch {
+			return compactionCancelled("Codex compaction delegate failed; previous history preserved");
+		}
+	}
+
+	function summaryNeedsRouting(event: any, ctx: any) {
+		if (!recoveryEnabled(ctx) || !isAccountChatModel(ctx.model) || !event.preparation?.messagesToSummarize ||
+			typeof ctx.modelRegistry?.streamSimple !== "function") return false;
+		// A native failure callback is too late to guard an interrupted POST.
+		// Manual /compact needs the same fence, even on a healthy primary:
+		// the process may stop before Pi emits any terminal event.
+		if (handoff.managed(ctx) && guardedCodexSummary(ctx.model)) return true;
+		if (handoff.active(ctx) || !isCurrentModelReady(ctx) || hasLocalIndex(event.branchEntries) ||
+			recoveryRetryGate.deferred(ctx.sessionManager, ctx.model) ||
+			priorSummaryBoundary(event.preparation, ctx) ||
+			(handoff.managed(ctx) && openAttempt(ctx.sessionManager.getBranch(), semanticKey)) ||
+			isCursorProviderId(ctx.model.provider)) return true;
+		// A healthy custom transport may own compaction through a later hook.
+		// Do not spend a competing summary merely because it is near threshold.
+		if (!handoff.managed(ctx) && !METERED_NATIVE_PROVIDERS.has(ctx.model.provider) &&
+			ctx.model.api !== "openai-codex-responses") return false;
+		if (handoff.managed(ctx)) {
+			try {
+				const plan = planRetained(event.preparation, ctx.sessionManager, ctx.model, handoff.settings(ctx));
+				if (plan.tight || plan.needsOutputClamp) return true;
+			} catch { return true; }
+		}
+		const shape = summaryShape(event.preparation, event.customInstructions);
+		if (!summaryFits(shape, ctx.model, ctx.model.maxTokens)) return true;
+		// Stock omits the native failed request's identity. For an automatic
+		// managed Codex cut, use Pi's compact() and registry directly even
+		// with just the primary. This does not enable alternate selection.
+		if (typeof event.registerNativeRecovery === "function") return false;
+		if (event.reason !== "manual" && handoff.managed(ctx) && ctx.model.api === "openai-codex-responses") return true;
+		// An alternate alone should not displace an eligible signed Anthropic summary.
+		if (config.routeCompactionToHealthyAccount && compactionCandidates(ctx).length > 0) return "alternate";
+		return false;
+	}
+
+	async function routePiSummary(event: any, ctx: any, initial?: { refusal: string; prefix: boolean }): Promise<any> {
+		if (recoveryController) return compactionCancelled("compaction already running");
 		const controller = new AbortController(), epoch = chainEpoch;
+		let stepTimer: ReturnType<typeof setTimeout> | undefined;
+		const lease = summaryCut = { controller, epoch };
 		recoveryController = controller;
 		const abort = () => controller.abort();
-		event.signal?.addEventListener?.("abort", abort, { once: true });
+		event.signal?.addEventListener("abort", abort, { once: true });
 		if (event.signal?.aborted) abort();
-		const current = () => !sessionClosed && !controller.signal.aborted && chainEpoch === epoch;
-		try {
-			activateRecoveryTools();
-			const active = new Set(pi.getActiveTools?.() ?? []);
-			const tools = (pi.getAllTools?.() ?? []).filter((tool: any) => active.has(tool.name));
-			const protectedBytes = Buffer.byteLength(ctx.getSystemPrompt?.() ?? "") + Buffer.byteLength(JSON.stringify(tools));
-			const thinking = pi.getThinkingLevel?.();
-			compactionObservation?.phase(`${model.provider}/${model.id}`, config.compactionWatchdogMs);
-			ctx.ui?.notify?.("Preparing a smaller working context in bounded pieces; original public history will remain searchable.", "info");
-			const result = await prepareNativeRecovery({ archives, getSession: () => recoveryContext.sessionManager,
-				isCurrent: current, signal: controller.signal, model, timeoutMs: config.compactionWatchdogMs,
-				customInstructions: event.customInstructions, protectedBytes,
-				generate: async (request, signal) => {
-					const admit = (payload: unknown, actualModel: any = model) => {
-						signal.throwIfAborted();
-						if (!current()) throw new Error("recovery:stale");
-						if (Buffer.byteLength(JSON.stringify(payload)) > recoveryBudget(actualModel).inputBytes)
-							throw new Error("recovery:serialized_request_budget");
-					};
-					const message = await ctx.modelRegistry.streamSimple(model, request, {
-						signal, maxTokens: recoveryOutputTokenLimit(model),
-						...(thinking ? { reasoning: thinking } : {}),
-						sessionId: ctx.sessionManager.getSessionId(), onPayload: admit, [PAYLOAD_ADMISSION]: admit,
-					}).result();
-					if (message.stopReason === "error") throw new Error(message.errorMessage || "recovery:generation_error");
-					return { text: (message.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n"),
-						stopReason: message.stopReason, hasToolCalls: (message.content ?? []).some((b: any) => b.type === "toolCall") };
-				},
+		const role = config.semanticSummary;
+		const destination = ctx.model, route = recoveryRouteKey(destination), managed = handoff.managed(ctx);
+		const recovering = handoff.active(ctx) || event.reason === "overflow";
+		const automatic = managed && destination.api === "openai-codex-responses" && event.reason !== "manual";
+		const deadline = automatic ? performance.now() + AUTOMATIC_CODEX_BUDGET_MS : Infinity;
+		const expire = () => controller.abort(new Error("recovery:summary_timeout"));
+		let totalTimer: ReturnType<typeof setTimeout> | undefined;
+		let attempted: any, provisional: string | undefined;
+		let steps = 0, summaryChars: number | undefined, updating = false;
+		let refusedSteps = 0, allRefused = false;
+		let sent = 0, parts = 0, status: number | undefined, condensed = false, temporary = false;
+		const run = ctx.signal;
+		let queueConflict = false, started = false;
+		// Stock can report an input before this handler starts; the other
+		// ordering changes the lease inside it. A later input handler can
+		// consume the message instead of putting it into the queue.
+		const pendingInput = () => {
+			if (chainEpoch !== lease.epoch || !run || run !== ctx.signal || event.reason === "manual" ||
+				(!streamingInput && epoch === lease.epoch) || ctx.hasPendingMessages?.()) return;
+			return yieldForQueue(250, undefined, { signal: controller.signal }).then(() => {
+				if (chainEpoch === lease.epoch && !ctx.hasPendingMessages?.()) queueConflict = true;
 			});
-			recoveryProvisional = result.descriptor.archiveId;
-			if (!current() || !result.isCurrent()) throw new Error("recovery:stale");
-			// A metadata-only anchor lets native compaction retain NONE of the oversized
-			// tail. The complete canonical source remains referenced by the checkpoint.
-			pi.appendEntry("multi-account-recovery-anchor", { archiveId: result.descriptor.archiveId });
-			const firstKeptEntryId = ctx.sessionManager.getLeafId();
-			if (!firstKeptEntryId || !current() || !result.isCurrent()) throw new Error("recovery:stale");
-			logEvent("source_recovery_prepared", { passes: result.passes, pieces: result.acceptedPieces, archiveId: result.descriptor.archiveId });
-			return { compaction: guardRecoveryCommit({ summary: result.summary, firstKeptEntryId, tokensBefore: event.preparation.tokensBefore, details: result.details }, () => current() && result.isCurrent()) };
+		};
+		try {
+			// Stock Pi may proceed to a foreground prompt after a preflight veto.
+			if (managed && !handoff.active(ctx)) handoff.begin(ctx, destination);
+			if (role !== undefined && (!role || !config.routeCompactionToHealthyAccount || !managed ||
+				!isAccountChatModel(destination) || !event.preparation?.messagesToSummarize || typeof ctx.modelRegistry?.streamSimple !== "function"))
+				throw new Error("recovery:summary_policy_unavailable");
+			// An exact route name may be rebound to a different subscription while
+			// Pi is staging a summary. Fence both endpoints up to the append, not
+			// merely the foreground model ID. Nothing from this snapshot is logged.
+			const binding = (auth: Record<string, AuthEntry>, provider: string) => {
+				const entry = auth[provider];
+				if (!entry || !isEntryUsable(entry)) return undefined;
+				return createHash("sha256").update(JSON.stringify([entry.type, entry.accountId, entry.access, entry.key])).digest("hex");
+			};
+			// Registry refreshes can replace an endpoint without changing the
+			// provider name, stream function or credential in auth storage.
+			const endpoints = () => {
+				if (!role) return;
+				const hash = createHash("sha256").update(summaryEndpoint(ctx.model));
+				for (const [provider, id] of [[destination.provider, destination.id], [role.provider, role.model]]) {
+					const cfg = ctx.modelRegistry.getRegisteredProviderConfig?.(provider);
+					hash.update(summaryEndpoint(findModelIncludingHidden(ctx, provider, id)));
+					hash.update(JSON.stringify([cfg?.api, cfg?.baseUrl, cfg?.headers, cfg?.apiKey]));
+				}
+				return hash.digest("hex");
+			};
+			const endpointPin = endpoints();
+			const pins = new Map<string, string | undefined>();
+			if (role) {
+				const auth = readAuthFile();
+				for (const id of [destination.provider, role.provider]) pins.set(id, binding(auth, id));
+			}
+			const sameBindings = () => {
+				if (!role) return true;
+				if (endpoints() !== endpointPin) return false;
+				const auth = readAuthFile();
+				for (const [id, pin] of pins) if (binding(auth, id) !== pin) return false;
+				return !!pins.get(destination.provider) && (!attempted || (!!pins.get(attempted.provider) &&
+					hasRecoveryAdmission(ctx.modelRegistry, attempted, recoveryProviders)));
+			};
+			const key = recoveryProjectionKey(ctx.sessionManager);
+			const attemptOnBranch = () => (role || managed) && openAttempt(ctx.sessionManager.getBranch(), semanticKey);
+			let marker = attemptOnBranch(), recordingFailed = false;
+			const current = () => recoveryController === controller && !sessionClosed && !controller.signal.aborted && !event.signal?.aborted && performance.now() < deadline &&
+				chainEpoch === lease.epoch && (epoch === lease.epoch || ctx.hasPendingMessages?.() === true) &&
+				automaticFailoverEnabled() && recoveryEnabled(ctx) && recoveryRouteKey(ctx.model) === route &&
+				(!managed || handoff.managed(ctx)) && role === config.semanticSummary && sameBindings() && key === recoveryProjectionKey(recoveryContext.sessionManager) &&
+				marker === attemptOnBranch();
+			const check = () => {
+				if (performance.now() >= deadline) expire();
+				controller.signal.throwIfAborted();
+				if (recordingFailed) throw new Error("recovery:summary_attempt_unconfirmed");
+				if (queueConflict) throw new Error("recovery:input_unsettled");
+				if (!current()) throw new Error("recovery:stale");
+			};
+			// One guard per synthesis, including all parts and retries. A
+			// failed append must stay terminal even if an adapter catches it.
+			const recordAttempt = (route?: string) => {
+				check();
+				if (started) return;
+				const sm = ctx.sessionManager, parent = sm.getLeafId();
+				const kind = route ? flightType : attemptType;
+				recordingFailed = true;
+				pi.appendEntry(kind, route ? { route } : {});
+				const leaf = sm.getBranch().at(-1);
+				if (!leaf?.id || leaf.id === marker || leaf.id === parent || leaf.parentId !== parent ||
+					leaf.id !== sm.getLeafId() || leaf.type !== "custom" || leaf.customType !== kind ||
+					!leaf.data || Object.keys(leaf.data).length !== Number(!!route) || leaf.data.route !== route)
+					throw new Error("recovery:summary_attempt_unconfirmed");
+				marker = leaf.id;
+				started = true;
+				recordingFailed = false;
+				check();
+				if (checkpoint && checkpoint.signal === event.signal) checkpoint.attempt = {
+					id: leaf.id, session: sm.getSessionId(), file: sm.getSessionFile?.(), source: recoveryRouteKey(destination), ordinary: kind === flightType,
+				};
+			};
+			check();
+			// Pi labels ctx.compact() as manual too. Never let our own guard
+			// or an unfocused background request reissue an unresolved attempt.
+			if (marker && (event.reason !== "manual" || contextGuardCompactionInFlight ||
+				typeof event.customInstructions !== "string" || !event.customInstructions.trim()))
+				throw new Error("recovery:automatic_retry_paused");
+			// A failed exact target is not an unavailable target. Removing it
+			// from the next automatic pass would silently promote its reserve
+			// after an ambiguous failure, even without a definitive refusal.
+			if (role && event.reason !== "manual" && recoveryRetryGate.paused(ctx.sessionManager,
+				{ provider: role.provider, id: role.model })) throw new Error("recovery:automatic_retry_paused");
+			if (recoveryRetryGate.deferred(ctx.sessionManager, destination)) {
+				holdFailedSummary(ctx, event, false);
+				throw new Error("recovery:service_cooldown");
+			}
+			// An unresolved flight can cause a second host pressure check. It is
+			// a veto above, not a second synthesis with a new timer.
+			if (automatic) {
+				totalTimer = setTimeout(expire, AUTOMATIC_CODEX_BUDGET_MS);
+				totalTimer.unref?.();
+			}
+			const original = restoreIndexedHistory(event.preparation, event.branchEntries, archives);
+			const hint = !initial ? priorSummaryBoundary(original, ctx) : undefined;
+			const repair = event.reason === "manual" && typeof marker === "string" ? marker : undefined;
+			const prepared = event.reason === "manual" && !repair && !hint
+				? original : keepPendingTogether(original, ctx.sessionManager, hint, repair);
+			handoff.activateTools();
+			const retained = planRetained(prepared, ctx.sessionManager, destination, handoff.settings(ctx));
+			const p = retained.preparation;
+			const shape = summaryShape(p, event.customInstructions);
+			const rejected = new Set<string>(), reduced = new Map<string, number>();
+			if (initial?.refusal === "context") {
+				const failed = shape[initial.prefix ? shape.length - 1 : 0];
+				reduced.set(destination.provider, smallerBatchScale(failed.tokens + 2048, destination));
+			} else if (initial) rejected.add(destination.provider);
+			const { descriptor } = archives.capture();
+			provisional = recoveryProvisional = descriptor.archiveId;
+			for (let attempt = 0; attempt < COMPACTION_MAX_ATTEMPTS; attempt++) {
+				check();
+				const primary = isCurrentModelReady(ctx) && !isCursorProviderId(destination.provider) ? destination : undefined;
+				const others = config.routeCompactionToHealthyAccount ? compactionCandidates(ctx, role) : [];
+				const candidates = role ? roleRoutes(role, others, primary) : [...(primary ? [primary] : []), ...others];
+				const veto = role && summaryVeto();
+				const eligible = candidates.filter(m => !veto?.(m) && (!role || pins.has(m.provider) && !!pins.get(m.provider)) && !isFailoverExempt(m.provider) && !rejected.has(m.provider) && m.contextWindow >= 8192 &&
+					(!role || (!isRotationExcluded(m) && hasRecoveryAdmission(ctx.modelRegistry, m, recoveryProviders))));
+				const routes = eligible.filter(m => !recoveryRetryGate.deferred(ctx.sessionManager, m) &&
+					(event.reason === "manual" || !recoveryRetryGate.paused(ctx.sessionManager, m)));
+				if (eligible.length && !routes.length) throw new Error("recovery:automatic_retry_paused");
+				// Preserve the configured account/quality order for one-pass candidates.
+				// Only if *none* fits choose the largest eligible update budget.
+				const scale = (m: any) => reduced.get(m.provider) ?? 1;
+				// A smaller, explicitly selected model gets Pi updates before we
+				// consider its authorized fallback. Never optimize consent away.
+				const whole = (role ? routes.slice(0, 1) : routes).find(m => !reduced.has(m.provider) && summaryFits(shape, m));
+				const capacity = (m: any) => Math.min(m.contextWindow - recoveryOutputTokenLimit(m), m.maxInputTokens ?? Infinity,
+					(m.inputLimits?.maxRequestBytes ?? Infinity) / 3.25) * scale(m);
+				const model = whole ?? (role ? routes[0] : routes.sort((a, b) => capacity(b) - capacity(a))[0]);
+				if (!model) {
+					// A rejection of every POST is different from losing a reply. Keep
+					// the actual cooldown, not a permanent second failure gate. Do
+					// not settle a successful prefix or a previous unknown attempt.
+					if (steps > 0 && refusedSteps === steps && !initial && !updating && epoch === chainEpoch) {
+						check();
+						holdFailedSummary(ctx, event, false);
+						if (!role && !started) allRefused = true;
+						else if (started && marker && ctx.sessionManager.getLeafId() === marker) {
+							pi.appendEntry(refusedType, { attempt: marker });
+							allRefused = !attemptOnBranch();
+						}
+					}
+					throw new Error("recovery:no_available_summarizer");
+				}
+				attempted = model;
+				const name = ref(model.provider, model.id);
+				compactionObservation?.phase(name, config.compactionWatchdogMs, automatic ? AUTOMATIC_CODEX_BUDGET_MS : undefined);
+				ctx.ui?.notify?.(whole ? `Pi: summarizing on ${name}.` : `Pi: no single window fits; summarizing in stages on ${name}.`, "info");
+				const signal = controller.signal;
+				let requestTokens = 0;
+				const initialSteps = steps;
+				// A registered direct or locally owned Codex route can prove
+				// an ordinary refusal. Exact role routes remain direct-only.
+				const guarded = managed && !role && !initial && guardedCodexSummary(model) &&
+					hasRecoveryAdmission(ctx.modelRegistry, model, recoveryProviders);
+				const relay = guarded && proxiedCodexSummary(model);
+				const authBefore = guarded && readAuthFile();
+				const pin = authBefore && authBefore[model.provider]?.type === "oauth" && binding(authBefore, model.provider);
+				if (guarded && !pin) throw new Error("recovery:summary_binding");
+				const endpoint = pin && summaryEndpoint(model);
+				const destinationPin = pin && binding(authBefore, destination.provider);
+				const bindingsMatch = (auth: Record<string, AuthEntry>) => !!pin &&
+					binding(auth, model.provider) === pin && binding(auth, destination.provider) === destinationPin &&
+					endpoint === summaryEndpoint(model) && hasRecoveryAdmission(ctx.modelRegistry, model, recoveryProviders);
+				const authorize = (url: string, headers: Headers) => {
+					if (url !== UPSTREAM_BASE.codex + "/codex/responses" || usageFamily(model.provider) !== "codex") return false;
+					const auth = readAuthFile(), e = auth[model.provider];
+					if (role ? binding(auth, model.provider) !== pins.get(model.provider) : !bindingsMatch(auth)) return false;
+					if (e?.type !== "oauth" || !e.access || summaryVeto(auth)(model)) return false;
+					const account = getCodexAccountIdFromAccessToken(e.access) ?? e.accountId;
+					return !!account && (!e.accountId || account === e.accountId) && headers.get("chatgpt-account-id") === account &&
+						headers.get("authorization") === "Bearer " + e.access;
+				};
+				const authorizeLocal = (url: string, headers: Headers) => {
+					if (!proxiedCodexSummary(model) || url !== model.baseUrl + "/codex/responses" ||
+						!summaryTickets(model.provider) || !bindingsMatch(readAuthFile())) return false;
+					const placeholder = placeholderKeyFor("codex");
+					return (headers.get("authorization") === "Bearer " + placeholder &&
+						headers.get("chatgpt-account-id") === getCodexAccountIdFromAccessToken(placeholder)) ||
+						authorize(UPSTREAM_BASE.codex + "/codex/responses", headers);
+				};
+				// The fork owns ordinary same-model Codex cuts. Keep Pi's interruption
+				// journal and commit fence around it, including the delegate's lazy
+				// ownership check. Recovery and changed boundaries stay with Pi.
+				if (pin && !relay && !recovering && !marker && !hint && !attempt && model === destination &&
+					whole && p === event.preparation && !retained.tight && ownsCodexCompaction(model)) {
+					if (summaryVeto()(model)) throw new Error("recovery:summary_binding");
+					recordAttempt(delayRoute(model));
+					const owned = await delegateCodexCompaction({ ...event, signal: AbortSignal.any([signal, event.signal]) }, ctx);
+					await pendingInput();
+					check();
+					if (!("compaction" in owned) || !owned.compaction) throw new Error("recovery:summary_failed");
+					const result = owned.compaction;
+					retained.checkResult(result.summary);
+					const commit = () => current() && bindingsMatch(readAuthFile());
+					if (!commit()) throw new Error("recovery:conflicting_response");
+					return { compaction: guardRecoveryCommit({
+						...result, get summary() { return result.summary; },
+						details: { ...result.details as object, [RECOVERY_DETAIL]: descriptor, [semanticKey]: { delegated: true } },
+					}, commit) };
+				}
+				let lastCompletedStep = initialSteps, denied: 402 | 429 | undefined, retryAt: number | undefined;
+				try {
+					// Keep native split handling for tight/shifted cuts: a large result
+					// can require a follow-on update at a different boundary.
+					const combined = automatic && pin && event.reason === "threshold" && !event.customInstructions &&
+						!retained.tight && model === destination && whole && attempt === 0 ? joinedThreshold(p, model) : undefined;
+					const run = (preparation: typeof p, focus = event.customInstructions) => withCompactionSignal(compactOnRoute({ preparation, model,
+						focus, thinking: pi.getThinkingLevel?.(), signal, scale: scale(model), check, exactResponse: !!role,
+						// Hosts without getSettings cannot confirm that the owner allows
+						// retries. Do not silently restore Pi's default retry budget.
+						retry: typeof (pi as any).getSettings === "function" ? (pi as any).getSettings()?.retry :
+							{ enabled: false, maxRetries: 0, baseDelayMs: 0 },
+						pendingInput,
+						onAccountRefusal: (status, until) => { denied = status; retryAt = until; },
+						onPartComplete: () => { lastCompletedStep = steps; parts++; },
+						onResponseEvidence: (n, code) => { sent += n; status = code; },
+						authorizeWire: role ? authorize : undefined,
+						automaticWire: pin ? (relay ? authorizeLocal : authorize) : undefined,
+						automaticRelay: relay ? summaryRelay(model.provider, check, authorize) : undefined,
+						beforeAutomaticSend: pin ? () => {
+							if (started) return;
+							recordAttempt(delayRoute(model));
+							if (!bindingsMatch(readAuthFile())) throw new Error("recovery:summary_binding");
+						} : undefined,
+						allowCheckpointUpdate: () => {
+							if (!pin || condensed || updating || !current()) return false;
+							condensed = true;
+							return true;
+						},
+						stream: (m, c, o) => {
+							if (role && (!hasRecoveryAdmission(ctx.modelRegistry, m, recoveryProviders) ||
+								usageFamily(m.provider) !== "codex" || m.baseUrl?.replace(/\/+$/, "") !== UPSTREAM_BASE.codex))
+								throw new Error("recovery:summary_route_changed");
+							if (role && !started) recordAttempt();
+							return ctx.modelRegistry.streamSimple(m, c, o);
+						},
+						onStep(tokens) {
+							denied = undefined; retryAt = undefined;
+							requestTokens = tokens;
+							if (++steps > 64) throw new Error("recovery:summary_step_limit");
+							// A shorter per-step watchdog still wins. Never renew the total timer.
+							clearTimeout(stepTimer);
+							if (config.compactionWatchdogMs < deadline - performance.now()) {
+								stepTimer = setTimeout(expire, config.compactionWatchdogMs);
+								stepTimer.unref?.();
+							}
+						},
+					}), signal);
+					let result = await run(combined?.preparation ?? p, combined?.focus);
+					check();
+					summaryChars = result.summary.length;
+					const update = retained.updateFor(result.summary);
+					if (update) {
+						// One bounded native update on this same route. Its input must
+						// fit without further staging or a repeat of the original pass.
+						if (!summaryFits(summaryShape(update.preparation, event.customInstructions), model, undefined, scale(model)))
+							throw new Error("recovery:retained_context_exceeds_budget");
+						updating = true;
+						const prior = result.usage;
+						result = await run(update.preparation);
+						check();
+						summaryChars = result.summary.length;
+						retained.checkResult(result.summary, update.moved);
+						if (prior) result.usage = result.usage ? addUsage(prior, result.usage) : prior;
+					}
+					const moved = update?.moved ?? retained.moved;
+					// The same identity must still own the accepted replies after a
+					// long wait, including through later before-compact handlers.
+					const commit = () => current() && (!pin || bindingsMatch(readAuthFile()));
+					if (!commit()) throw new Error("recovery:conflicting_response");
+					compactionRoutedNote = `Pi summary on ${name}`;
+					logEvent("pi_summary_prepared", { session: sessionInstanceId, provider: model.provider, steps, staged: !whole, joined: !!combined, attempt, moved, updating, summaryChars, sent, parts, condensed });
+					return { compaction: guardRecoveryCommit({ ...result, details: { ...result.details as object,
+						[RECOVERY_DETAIL]: descriptor, [semanticKey]: { steps, provider: model.provider, model: model.id } } }, commit) };
+				} catch (error) {
+					if (recordingFailed && event.reason !== "manual" && !event.signal?.aborted &&
+						recoveryController === controller && run === ctx.signal && epoch === chainEpoch && !sent && !parts) {
+						try { recoveryRetryGate.rememberBoundary(ctx.sessionManager, destination, p.firstKeptEntryId); }
+						catch { /* A broken journal cannot weaken the original veto. */ }
+					}
+					check();
+					const message = error instanceof Error ? error.message : String(error);
+					if (pauseCompactionForAccessFailure(message, ctx)) throw new Error("recovery:access_refused");
+					// Expiry is permission to reassess on a later turn only. Never
+					// remove an older marker, redo a prefix, switch to a reserve or
+					// schedule another retry after Pi has spent its allowance.
+					if (error instanceof ServiceRefusal && pin && !initialSteps && !parts && started && marker &&
+						!updating && !initial && !queueConflict && epoch === chainEpoch && ctx.sessionManager.getLeafId() === marker) {
+						holdFailedSummary(ctx, event, false);
+						recoveryRetryGate.defer(ctx.sessionManager, model, error.until, p.firstKeptEntryId,
+							(type, data) => pi.appendEntry(type, data));
+						if (attemptOnBranch()) throw new Error("recovery:service_pause_unconfirmed");
+						temporary = true;
+						throw error;
+					}
+					// A failed prefix or later batch is not a failed first request.
+					// Do not lose the accepted part's cost by starting over on a spare.
+					if (managed && model.api === "openai-codex-responses" && lastCompletedStep > initialSteps) {
+						if (denied) summaryRefusal(model, message, retryAt);
+						if (steps > lastCompletedStep) holdFailedSummary(ctx, event);
+						throw error;
+					}
+					if (role && !updating && steps === initialSteps && message === "recovery:single_message_or_previous_summary_exceeds_budget") {
+						rejected.add(model.provider);
+						continue;
+					}
+					if (role && (updating || !(error instanceof SummaryRefusal))) throw error;
+					const refusal = error instanceof SerializedRequestLimit ? "context" : summaryRefusal(model, message, retryAt, status => {
+						if (denied === status && steps === initialSteps + 1 && refusalBackoffActive(model.provider)) refusedSteps++;
+					});
+					if (!refusal || updating) throw error;
+					if (refusal === "context" && requestTokens && !reduced.has(model.provider))
+						reduced.set(model.provider, smallerBatchScale(requestTokens, model));
+					else rejected.add(model.provider);
+				}
+			}
+			throw new Error("recovery:summary_attempt_limit");
 		} catch (error) {
-			if (current() && !event.signal?.aborted) recoveryRetryGate.fail(ctx.sessionManager, model);
-			if (recoveryProvisional) { archives.discard(recoveryProvisional); recoveryProvisional = undefined; }
-			const reason = `Source recovery stopped; original history retained (${String(error instanceof Error ? error.message : error).slice(0, 180)})`;
-			ctx.ui?.notify?.(reason, "warning");
-			logEvent("source_recovery_blocked", { reason });
+			if (controller !== recoveryController) return { cancel: true, reason: "summary ownership changed" };
+			if (attempted && !allRefused && !temporary && !queueConflict && epoch === chainEpoch && !event.signal?.aborted) recoveryRetryGate.fail(ctx.sessionManager, attempted);
+			if (provisional) archives.discard(provisional);
+			recoveryProvisional = undefined;
+			// Pi owns its signal and terminal outcome (including a real host deadline).
+			// An interrupted stream can settle before session_compact_failed is emitted.
+			if (event.signal?.aborted) return compactionCancelled("summary interrupted by host");
+			const code = error instanceof Error && /^recovery(?:_source|_archive)?:[a-z_]+$/.test(error.message) ? error.message :
+				sent && status === 0 ? "recovery:summary_outcome_unknown" : "recovery:summary_failed";
+			const limit = error instanceof CheckpointTextLimit;
+			// A failed journal write or changed binding is not permission to
+			// continue this response on a fitting destination. Do not invent an
+			// uncertain POST just to fence a local pre-dispatch failure.
+			if (steps && !queueConflict && epoch === chainEpoch && run === ctx.signal &&
+				(code === "recovery:summary_attempt_unconfirmed" || code === "recovery:stale" || code === "recovery:summary_binding"))
+				holdFailedSummary(ctx, event, false);
+			if (code === "recovery:summary_timeout" && !queueConflict && epoch === chainEpoch)
+				holdFailedSummary(ctx, event, started || sent > 0 || parts > 0);
+			if (steps && !queueConflict && epoch === chainEpoch && !limit && !temporary &&
+				["recovery:summary_failed", "recovery:summary_outcome_unknown", "recovery:incomplete_summary", "recovery:conflicting_response", "recovery:service_delay_limit", "recovery:service_pause_unconfirmed", "recovery:access_refused"].includes(code))
+				holdFailedSummary(ctx, event);
+			// Don't change Pi's overflow/omission ordering on a real account
+			// refusal. Only prioritize the local stop at the dispatch boundary.
+			// Lack of HTTP evidence never clears an existing uncertainty marker.
+			if (run && run === ctx.signal && failedSummaryRuns.has(run) && !sent && !parts &&
+				["recovery:summary_attempt_unconfirmed", "recovery:stale", "recovery:summary_binding", "recovery:conflicting_response"].includes(code))
+				localSummaryStop = run;
+			logEvent("pi_summary_blocked", { session: sessionInstanceId, code, trigger: event.reason, steps, updating, summaryChars, sent, parts, status, condensed,
+				...(temporary ? { cause: "service_unavailable" } : limit ? { cause: "checkpoint_text_limit" } :
+					code === "recovery:summary_failed" ? { observation: !sent ? "no_http_evidence" : status === 0 ? "response_lost" :
+						status === 200 ? "stream_or_checkpoint_failed" : "request_failed" } : {}) });
+			if (queueConflict && run === ctx.signal && !run.aborted && chainEpoch === lease.epoch) {
+				// No proof this correction was queued. Do not let Pi continue the
+				// previous turn, or a late preflight resurrect it on stock.
+				cancelledStream = true;
+				stopCheckpointRun(ctx);
+				const reason = "Response stopped: a concurrent input was not confirmed in the queue. History retained.";
+				ctx.ui?.notify?.(reason, "warning");
+				return compactionCancelled(reason);
+			}
+			// Stock preflight can proceed despite a veto. A non-owned adapter has
+			// no final payload fence. Stop this run, not a later prompt on another route.
+			if (!managed && typeof event.registerNativeRecovery !== "function" && event.reason === "threshold" && !event.signal?.aborted && epoch === chainEpoch &&
+				recoveryRouteKey(ctx.model) === route && ctx.isIdle?.() === false) {
+				// Older Pi can acknowledge abort before a run signal exists but
+				// still start the pending response. Stop only that same preflight.
+				if (!insideRun && !ctx.signal) preflightStop = { session: ctx.sessionManager.getSessionId(), route };
+				ctx.abort?.();
+			}
+			// The policy/access diagnostic has already been emitted. Don't then
+			// recommend another account, especially for an opaque refusal.
+			if (code === "recovery:access_refused") return compactionCancelled("Summary paused after access refusal. History retained.");
+			const reason = code === "recovery:summary_timeout" ? "Pi summary timed out. History retained. Check the previous attempt before using /compact <focus>."
+				: limit ? "Pi summary not saved: the completed checkpoint exceeded Pi's text budget. History retained. Use /compact with a narrower focus."
+				: temporary || code === "recovery:service_cooldown" ? "Summary service temporarily unavailable. History retained. Retry after the service cooldown."
+				: code === "recovery:automatic_retry_paused" ? retryPaused
+				: code === "recovery:summary_outcome_unknown" ? "No confirmed summary response. History retained. Reconcile the previous attempt before using /compact <focus>."
+				: `Pi summary not saved (${code}). Original history retained.`;
+			if (code === "recovery:summary_outcome_unknown" || code === "recovery:automatic_retry_paused")
+				notifySummaryPause(ctx, reason, event.reason === "manual");
+			else ctx.ui?.notify?.(reason, "warning");
 			return compactionCancelled(reason);
 		} finally {
-			event.signal?.removeEventListener?.("abort", abort);
-			if (!recoveryProvisional && recoveryController === controller) recoveryController = undefined;
+			clearTimeout(stepTimer);
+			clearTimeout(totalTimer);
+			event.signal?.removeEventListener("abort", abort);
+			if (!recoveryProvisional && recoveryController === controller) { recoveryController = undefined; summaryCut = undefined; }
 		}
 	}
 
@@ -9104,6 +9800,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// that on every host without `pi.continueAgent` — i.e. every pi-coding-agent 0.80.3+,
 		// where seamless resume was removed — the pending resume silently refused to inject, and
 		// the user had to re-send the prompt by hand. Accept an explicit resume context instead.
+		if (!recoveryStillOwned(ctx)) return false;
 		const source = currentPromptSwitch ?? resumeFrom;
 		const blocked = !source
 			? "no switch or resume context"
@@ -9149,11 +9846,21 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			// current turn settles instead of being rejected; the host ignores it when not streaming.
 			// `sendUserMessage` is async on the host: a rejected promise would otherwise escape this
 			// synchronous try/catch as an unhandled rejection AND still report success here.
-			await Promise.resolve(
-				pi.sendUserMessage(prompt, {
-					deliverAs: "followUp",
-				}),
-			);
+			// A native threshold checkpoint can replace the failed assistant tail
+			// before continue(). In that case Pi polls steering BEFORE the next
+			// request but drains a follow-up only AFTER a second answer. At this
+			// settled error boundary there is no tool or owner queue to interrupt.
+			// Preserve the synthetic origin instead of manufacturing a user record.
+			const retry = sameModelRetry && source?.reason === settledRetry;
+			const transition = (retry || handoff.active(ctx)) && !toolInFlight && typeof pi.sendMessage === "function";
+			if (retry && !transition) throw new Error("No safe retry boundary");
+			// A queued custom message bypasses before_agent_start. When sent
+			// while idle, the host can identify it by type instead of a sticky flag.
+			if (transition) expectingInjectedContinuation = false;
+			await Promise.resolve(transition
+				? pi.sendMessage({ customType: retry ? RETRY_MESSAGE : HANDOFF_MESSAGE, content: prompt, display: true },
+					{ deliverAs: "steer", triggerTurn: true })
+				: pi.sendUserMessage(prompt, { deliverAs: "followUp" }));
 			logEvent("continuation_injected", {
 				session: sessionInstanceId,
 				from: source?.from,
@@ -9258,7 +9965,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			}
 		}
 		if (sessionClosed || userAbortedChain || ctx.signal?.aborted) return false;
-		if (resumeEpoch !== chainEpoch) return false;
+		if (resumeEpoch !== chainEpoch || !recoveryStillOwned(ctx)) return false;
 		const stopResumeWatch = beginResumeWatch(ctx);
 		logEvent("resume_start", {
 			session: sessionInstanceId,
@@ -9368,6 +10075,12 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				);
 			}
 			return false;
+		}
+		// Pi will drain the owner's queued direction after the failed turn.
+		// A second wake here would start a stale task after that direction.
+		if (handoff.active(ctx) && ctx.hasPendingMessages?.()) {
+			currentPromptSwitch = undefined;
+			return true;
 		}
 		const resumed = await resumeWithExistingContext(ctx, {
 			from: dispatchSwitch.from,
@@ -9511,6 +10224,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	 */
 	function allowAction(kind: string, ctx: any): boolean {
 		if (governorStopped()) return false;
+		if (!recoveryStillOwned(ctx)) return false;
 		actionsSinceRequest++;
 		actionsSinceSuccess++;
 		if (firstActionSinceRequestAt === 0) firstActionSinceRequestAt = Date.now();
@@ -9632,8 +10346,14 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	 * one is how an old automatic chain resumed after `/multi-account next` had already found a
 	 * working account.
 	 */
-	function claimUserControl(reason: string) {
-		recoveryController?.abort();
+	function claimUserControl(reason: string, queuedInput = false) {
+		retryBatch = undefined;
+		recoveryGoalId = undefined;
+		// A queued follow-up does not change the source. Only accept it at commit
+		// if the queue, destination and original projection still agree.
+		if (queuedInput && recoveryProvisional && summaryCut && summaryCut.controller === recoveryController && summaryCut.epoch === chainEpoch)
+			summaryCut.epoch++;
+		else recoveryController?.abort();
 		chainEpoch++;
 		if (reason === "interactive input" || reason.startsWith("manual")) {
 			contextGuardAccessFailure = undefined;
@@ -9695,6 +10415,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		const epoch = chainEpoch;
 		if (
 			!hasPendingResume() ||
+			!recoveryStillOwned(ctx) ||
 			isBreakerOpen() ||
 			userAbortedChain ||
 			!automaticFailoverEnabled() ||
@@ -9758,6 +10479,24 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// never rotate to a sibling model (which would silently downgrade e.g. gpt-5.5 → gpt-5.4
 		// on the same account, whose quota is shared, so the downgrade escapes nothing).
 		if (isSameModelResumeReason(pendingSnapshot?.reason ?? "")) {
+			// Do not let the generic switch/re-arm path move this retry to a different
+			// account, revive a replaced task, or re-queue a declined continuation.
+			if (pendingSnapshot?.batch) {
+				const now = Date.now();
+				if (!ownsFailedTurn(ctx, pendingSnapshot.batch) || currentPromptSwitch || toolInFlight ||
+					unmanagedLimitBackoffs.get(sourceModel.provider)?.refusedThisTask) {
+					clearPendingContinuation();
+					logEvent("retry_batch_cancelled", { reason: "ownership changed" });
+					return;
+				}
+				if ((pendingSnapshot.retryAt ?? now) > now || providerRecoveryAt(sourceModel.provider, now) > now) {
+					schedulePendingWake(ctx);
+					return;
+				}
+				clearPendingContinuation();
+				await resumeWithExistingContext(ctx, { from: pendingSnapshot.from, reason: settledRetry });
+				return;
+			}
 			const inFlight = pendingSnapshot?.reason === IN_FLIGHT_PENDING_REASON;
 			if (inFlight && !inFlightRetryStillBound(ctx)) {
 				logEvent("in_flight_retry_skipped", { reason: "failed turn no longer pending" });
@@ -9963,6 +10702,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		options: {
 			mode?: PendingResumeMode;
 			retryDelayMs?: number;
+			batch?: RetryBatch;
 			/** Keep the marker in this session only; nothing is written to the shared state file. */
 			sessionOnly?: boolean;
 		} = {},
@@ -9970,7 +10710,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// A stop that leaves an armed resume behind in the state file is not a stop: the next
 		// session reads it, `status` reports work pending, and the user is told something is
 		// waiting to continue when nothing is.
-		if (governorStopped() || isBreakerOpen() || userAbortedChain || supervisedClaude(failedModel.provider)) return;
+		if (governorStopped() || isBreakerOpen() || userAbortedChain || supervisedClaude(failedModel.provider) || !recoveryStillOwned(ctx)) return;
 		const from = ref(failedModel.provider, failedModel.id);
 		const alreadyPending = hasPendingResume();
 		const mode = options.mode ?? "auto-continue";
@@ -9979,6 +10719,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			reason,
 			mode,
 			since: pendingResume?.since ?? Date.now(),
+			batch: options.batch,
 			// Backoff belongs to this attempt, never shared account/quota health.
 			retryAt: isTransientPendingReason(reason)
 				? Date.now() + (options.retryDelayMs ?? config.transientCooldownMs)
@@ -10028,7 +10769,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				busy
 					? `Provider failover [v${VERSION}]: the previous turn is still busy on ${failedModel.provider}/${failedModel.id}. Resuming the SAME model in ~${formatDelay(delay)} (re-checks every ${formatDelay(config.pendingPollMs)}) — it will not be downgraded. Esc, a new message, or /multi-account stop cancels it.`
 					: transient
-						? `Provider retry: temporary error on ${failedModel.provider}/${failedModel.id}. Retrying the SAME account and model in ~${formatDelay(delay)} (re-checks every ${formatDelay(config.pendingPollMs)}). Esc, a new message, or /multi-account stop cancels it.`
+						? `Provider retry: temporary error on ${failedModel.provider}/${failedModel.id}. Retrying the SAME account and model in ~${formatDelay(delay)} (re-checks every ${formatDelay(config.pendingPollMs)}). A new message or /multi-account stop cancels it.`
 						: `Provider failover: all accounts are cooling down. This session will retry automatically in ~${formatDelay(delay)} (and re-checks every ${formatDelay(config.pendingPollMs)}). Esc during a run, a new user message, /multi-account stop, or leaving the session cancels it.`,
 				"warning",
 			);
@@ -10044,7 +10785,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		const bound = inFlightRetry;
 		if (!bound || bound.epoch !== chainEpoch || sessionClosed || userAbortedChain) return false;
 		if (bound.entryId === undefined && !bindInFlightRetryEntry(ctx)) return false;
-		const branch = inFlightBranch(ctx);
+		const branch = sessionBranch(ctx);
 		if (!branch) return false;
 		const candidates = inFlightCandidates(branch, bound);
 		if (candidates.length !== 1) return false;
@@ -10055,7 +10796,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		return last === entry;
 	}
 
-	function inFlightBranch(ctx: any): any[] | undefined {
+	function sessionBranch(ctx: any): any[] | undefined {
 		try {
 			const branch = typeof ctx?.sessionManager?.getBranch === "function" ? ctx.sessionManager.getBranch() : undefined;
 			return Array.isArray(branch) ? branch : undefined;
@@ -10076,7 +10817,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	function bindInFlightRetryEntry(ctx: any): boolean {
 		const bound = inFlightRetry;
 		if (!bound) return false;
-		const branch = inFlightBranch(ctx);
+		const branch = sessionBranch(ctx);
 		const candidates = branch ? inFlightCandidates(branch, bound) : [];
 		const entry = candidates.length === 1 ? candidates[0] : undefined;
 		if (!entry || entry.message !== bound.message || typeof entry.id !== "string" || !entry.id) {
@@ -10129,17 +10870,49 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			{ retryDelayMs: Math.max(0, retryAt - Date.now()), sessionOnly: true });
 	}
 
+	function ownsFailedTurn(ctx: any, batch: RetryBatch): boolean {
+		if (!batch.entryId || sessionClosed || batch.epoch !== chainEpoch || userAbortedChain ||
+			ctx.signal?.aborted || ctx.hasPendingMessages?.() || batch.route !== recoveryRouteKey(ctx.model) ||
+			batch.session !== ctx.sessionManager.getSessionId() || batch.file !== ctx.sessionManager.getSessionFile?.() ||
+			batch.goal !== activeGoal(ctx)?.id) return false;
+		const branch = sessionBranch(ctx);
+		if (!branch) return false;
+		// Pi records a context omission BEFORE an abortable retry sleep. Esc in
+		// this sleep can settle with aborted=false and no second assistant.
+		for (let i = branch.length - 1; i >= 0; --i) {
+			const e = branch[i];
+			if (e.type === "message") return e.id === batch.entryId && e.message === batch.message &&
+				e.message.stopReason === "error" && e.message.provider === batch.model.provider && e.message.model === batch.model.id;
+			if (e.type === "context_edit" || e.type === "compaction" || e.type === "branch_summary" ||
+				e.type === "model_change" || e.type === "custom_message") return false;
+		}
+		return false;
+	}
+
 	// A failed Run is not a failed subscription. Retry the exact route; neither
 	// repeated 5xx nor a watchdog proves that another provider is authorized.
 	function retryTemporaryFailure(
 		ctx: any,
 		failedModel: { provider: string; id: string },
 		errorText: string,
+		message: any,
 		retryDelayMs = config.transientCooldownMs,
 	) {
 		const cursorStall = isCursorProviderId(failedModel.provider) && isCursorUpstreamStall(errorText);
+		if (recoveryProjectionSupported && typeof ctx.sessionManager?.buildSessionProjection === "function") {
+			const resumed = continuationDispatchedForAgentTurn || !!activeResumeWatch ||
+				(retryBatch?.epoch === chainEpoch && retryBatch.resumed);
+			retryBatch = { epoch: chainEpoch, session: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile?.(),
+				route: recoveryRouteKey(ctx.model), goal: recoveryGoalId, model: failedModel, message, delay: retryDelayMs, resumed, cursorStall };
+			return;
+		}
+		armTemporaryRetry(ctx, failedModel, errorText, cursorStall, retryDelayMs);
+	}
+
+	function armTemporaryRetry(ctx: any, failedModel: { provider: string; id: string }, errorText: string,
+		cursorStall: boolean, retryDelayMs: number, batch?: RetryBatch) {
 		const failures = cursorStall ? noteCursorStallFailure(failedModel) : noteTransientFailure(failedModel);
-		if (continuationDispatchedForAgentTurn || activeResumeWatch) noteRecoveryFailure(ctx);
+		if (batch?.resumed || continuationDispatchedForAgentTurn || activeResumeWatch) noteRecoveryFailure(ctx);
 		currentPromptSwitch = undefined;
 		clearPendingContinuation();
 		if (cursorStall) logEvent("cursor_upstream_stall", {
@@ -10163,8 +10936,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		setPendingContinuation(
 			ctx,
 			failedModel,
-			`${TRANSIENT_PENDING_PREFIX} ${errorText.slice(0, 120)}`,
-			{ retryDelayMs },
+			batch ? settledRetry : `${TRANSIENT_PENDING_PREFIX} ${errorText.slice(0, 120)}`,
+			{ retryDelayMs, batch },
 		);
 	}
 
@@ -10962,20 +11735,26 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			}
 			const targets =
 				target === "all" ? [...invalidatedByProvider.keys()] : [target];
-			let revived = 0;
-			let changed = false;
+			let invalidations = 0, cooldowns = 0, failures = 0;
 			for (const p of targets) {
-				if (invalidatedByProvider.delete(p)) { revived++; changed = true; }
-				changed = exhaustedUntilByProvider.delete(p) || changed;
-				changed = limitRefusalByProvider.delete(p) || changed;
-				authFailures.delete(p);
+				if (invalidatedByProvider.delete(p)) invalidations++;
+				const cooled = exhaustedUntilByProvider.delete(p);
+				if (limitRefusalByProvider.delete(p) || cooled) cooldowns++;
+				if (authFailures.delete(p)) failures++;
 			}
-			if (changed) persist();
+			const adopted = !(invalidations || cooldowns) || persist().adopted;
 			refreshDiscovery(true, ctx);
-			ctx.ui.notify(
-				`pi-multi-account: revived ${revived} account(s)${target === "all" ? "" : ` (${target})`}. They are back in rotation.`,
-				"info",
-			);
+			// Clearing a marker proves neither authentication nor rotation eligibility.
+			const prefix = `pi-multi-account: revive ${target}: `;
+			if (!adopted) {
+				ctx.ui.notify(prefix + "could not confirm saved state. Check /multi-account status before retrying.", "warning");
+			} else if (!invalidations && !cooldowns && !failures) {
+				ctx.ui.notify(prefix + "nothing to revive; no matching local blocks.", "info");
+			} else {
+				const cleared = [invalidations && `${invalidations} invalidation(s)`, cooldowns && `${cooldowns} account cooldown(s)`,
+					failures && `${failures} local auth failure record(s)`].filter(Boolean).join(", ");
+				ctx.ui.notify(prefix + `cleared ${cleared}. Account availability is not verified.`, "info");
+			}
 			return;
 		}
 		if (command === "clear") {
@@ -11029,7 +11808,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			codexModelCatalogByProvider.clear();
 			discoveredCodexModelOrder = [];
 			responseCooldownHints.clear();
-			unmanagedRefusal = undefined;
+			foregroundRefusal = undefined;
 			inFlightRetry = undefined;
 			handledAssistantErrors.clear();
 			currentPromptSwitch = undefined;
@@ -11103,7 +11882,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				if (backoff?.refusedThisTask) backoff.until = 0;
 				else unmanagedLimitBackoffs.delete(arg1);
 				responseCooldownHints.delete(arg1);
-				if (unmanagedRefusal && parseTarget(unmanagedRefusal.model)?.provider === arg1) unmanagedRefusal = undefined;
+				if (foregroundRefusal && parseTarget(foregroundRefusal.model)?.provider === arg1) foregroundRefusal = undefined;
 				if (inFlightRetry?.provider === arg1) inFlightRetry = undefined;
 				activeCooldownFailureByProvider.delete(arg1);
 				limitStreakByProvider.delete(arg1);
@@ -11130,7 +11909,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			expectingInjectedContinuation = false;
 			authFailures.clear();
 			responseCooldownHints.clear();
-			unmanagedRefusal = undefined;
+			foregroundRefusal = undefined;
 			inFlightRetry = undefined;
 			handledAssistantErrors.clear();
 			usageByProvider.clear();
@@ -11289,16 +12068,19 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 					"info",
 				);
 			currentPromptSwitch = undefined;
+			// Unlike next, an explicit switch is satisfied by the current first choice.
+			// Alternative models in this slot do not make it a failed rotation.
+			const alreadySelected = candidates[0].provider === ctx.model?.provider && candidates[0].id === ctx.model?.id;
 			const switched = await activateFallback(
 				ctx,
 				ctx.model,
-				candidates,
+				alreadySelected ? [candidates[0]] : candidates,
 				`manual /multi-account switch ${target}`,
 				{ armContinuation: false, manual: true, allowExcluded: true },
 			);
 			currentPromptSwitch = undefined;
 			if (switched) {
-				announceManualChoice(ctx);
+				announceManualChoice(ctx, alreadySelected);
 				await resumeQueuedInputsAfterManualSwitch(ctx, true);
 			} else {
 				ctx.ui.notify(
@@ -11550,7 +12332,11 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		}
 		if (command === "enable" || command === "disable") {
 			config = { ...config, enabled: command === "enable" };
-			if (!config.enabled) clearPendingContinuation();
+			if (!config.enabled) {
+				clearPendingContinuation();
+				recoveryController?.abort();
+				handoff.reset();
+			} else restoreHandoff(ctx);
 			ctx.ui.notify(
 				`pi-multi-account: failover ${config.enabled ? "enabled" : "disabled"} for this Pi process`,
 				"info",
@@ -11582,6 +12368,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		const invalids = [...invalidatedByProvider.entries()].map(
 			([p, r]) => `${p} (${r.reason.slice(0, 40)})`,
 		);
+		const refreshPath = forcedRefreshPath(ctx);
 		ctx.ui.notify(
 			[
 				`pi-multi-account v${VERSION}: ${config.enabled ? "enabled" : "disabled"}${config.autoDiscover ? " · auto-discover ON" : " · auto-discover OFF"}`,
@@ -11607,11 +12394,17 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				`Retry backoffs (not provider reset times): ${cooldowns.length ? cooldowns.join(", ") : "none"}`,
 				`Next availability check: ${nextRecoveryStatus(ctx)}`,
 				`Invalidated (need re-login): ${invalids.length ? invalids.join(", ") : "none"}`,
+				`Forced OAuth refresh: ${refreshPath}${refreshPath === "proxy-sidecar-only" ? " (numbered proxy slots use the private sidecar)" : ""}`,
 				`Continuation: immediate ${config.autoContinue ? "ON" : "OFF"} · after all-account quota recovery ${config.resumeAfterAllAccountsRecover ? "ON" : "OFF"}`,
 				`Pending auto-resume: ${hasPendingResume() ? `yes (${pendingResume?.mode ?? "unknown"}; reason: ${pendingResume?.reason ?? "unknown"})` : "none"}`,
 				`Queued user messages: ${queuedUserInputs.length}`,
 				`Resume watchdog: ${activeResumeWatch ? `watching${toolInFlight ? " · tool running" : ""}` : "idle"} · auto-recover ${config.autoRecoverStuck ? "ON" : "OFF"}`,
+				`Context handoff: ${!config.recoverLargeContext || !automaticFailoverEnabled() ? "disabled"
+					: !recoveryEnabled(ctx) ? "unsupported host"
+					: handoff.managed(ctx) ? "adaptive (managed route)" : "adaptive (current route not covered)"}`,
 				`Compaction routing: ${config.routeCompactionToHealthyAccount ? "to healthy account" : "off"}${compactionRoutedNote ? ` (last: ${compactionRoutedNote})` : ""}${lastContextOverflowAt ? ` · last overflow ${formatUntil(lastContextOverflowAt)}` : ""}`,
+				`Context checkpoint: ${!automaticFailoverEnabled() || !recoveryEnabled(ctx) || !isAccountChatModel(ctx.model) || isFailoverExempt(ctx.model.provider)
+					? "inactive" : "Pi semantic summary"}`,
 				`Auto-continue breaker: ${isBreakerOpen() ? `OPEN — advisory mode until ${formatUntil(breakerOpenUntil)} (manual switching; /multi-account reset to re-enable)` : `closed${recoveryFailures ? ` (${recoveryFailures}/${BREAKER_FAILURE_THRESHOLD} recent failures)` : ""}`}`,
 				// The one line that answers "is it spinning?" without reading a log. A session that
 				// has stopped itself must be able to say so when asked, or the stop is just a
@@ -11763,31 +12556,224 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// `user` record is what lets the account we failed over TO see where the previous one
 	// actually stopped, instead of being told "don't repeat completed work" with no record
 	// of that work. See preserveInterruptedTurns() for the full rationale.
-	const preserveInterrupted = (messages: unknown) => {
-		if (!automaticFailoverEnabled() || !config.preserveInterruptedContext) return undefined;
+	const preserveInterrupted = (event: any, ctx: any) => {
+		if (!automaticFailoverEnabled()) return undefined;
+		const messages = event?.messages;
 		if (!Array.isArray(messages) || messages.length === 0) return undefined;
-		const preserved = preserveInterruptedTurns(messages);
-		if (preserved === messages) return undefined;
-		logEvent("interrupted_context_preserved", {
-			messages: messages.length,
-			folded: messages.length - preserved.length,
+		// Remove foreign replay data before an interrupted assistant can become
+		// a handoff record. The SDK must estimate this request, not the old one.
+		const foreign = handoff.managed(ctx) && messages.some(m => m?.role === "assistant" &&
+			(m.provider !== ctx.model.provider || m.model !== ctx.model.id || m.api !== ctx.model.api));
+		const visible = foreign ? copyForDestination(messages, ctx.model, false) : messages;
+		const preserved = config.preserveInterruptedContext ? preserveInterruptedTurns(visible) : visible;
+		if (preserved !== visible) logEvent("interrupted_context_preserved", {
+			messages: messages.length, folded: messages.length - preserved.length,
 		});
-		return preserved;
+		return preserved === messages ? undefined : { messages: preserved };
 	};
-	// A changed `context` result folds mid-conversation system messages (tool changes) into the
-	// leading one and rewrites the cached prefix, so hosts with the full-transcript event use it.
-	const fullTranscriptContext = piHasFullTranscriptContext(PI_HOST_VERSION);
-	if (!fullTranscriptContext) safeOn("context", (event: any) => {
-		const preserved = preserveInterrupted(event?.messages);
-		return preserved ? { messages: preserved } : undefined;
+	// Rewriting plain context folds mid-conversation tool changes into the cached prefix.
+	if (!piHasFullTranscriptContext(PI_HOST_VERSION)) safeOn("context", preserveInterrupted);
+	safeOn("context_with_system", preserveInterrupted);
+
+	// A checkpoint can precede the prompt, interrupt a tool loop or follow
+	// agent_end. Its signal and the current response signal are distinct.
+	type Pause = { route: string; anchor?: string; ceiling: number };
+	type Attempt = { id: string; session: string; file?: string; source: string; ordinary: boolean };
+	let checkpoint: { signal: AbortSignal; run?: AbortSignal; pause?: Pause; admission?: boolean; attempt?: Attempt } | undefined;
+	// A prior unresolved dispatch can veto a required cut on a new run.
+	// It does not by itself prove dispatch, interruption or server outcome.
+	let blockedFlight: Attempt | undefined;
+	// A quota or payment refusal can precede a successful cut on a different account.
+	// That cut is not evidence that the refused working account recovered.
+	const heldForQuota = "Request not sent: this account refused the summary and is still cooling down. History retained.";
+	let refusedCut: { session: string; provider: string; until: number } | undefined;
+	let heldRequest: { run: AbortSignal; epoch: number; route: string } | undefined;
+	function summaryBackoff(ctx: any, model: any) {
+		return refusedCut && refusedCut.provider === model.provider && refusedCut.session === ctx.sessionManager.getSessionId() &&
+			!hasManualPin(model.provider) && refusedCut.until > Date.now() && refusalUntil(model.provider) >= refusedCut.until;
+	}
+	function checkSummaryBackoff(ctx: any, model: any, fits: boolean) {
+		if (ctx.signal && (localSummaryStop === ctx.signal || (fits && failedSummaryRuns.has(ctx.signal))))
+			throw new Error(summaryStopped);
+		if (!fits || !summaryBackoff(ctx, model)) return;
+		if (ctx.signal) heldRequest = { run: ctx.signal, epoch: chainEpoch, route: recoveryRouteKey(model) };
+		throw new Error(heldForQuota);
+	}
+	let quiet: (Pause & { until: number }) | undefined;
+	let preflightStop: { session: string; route: string } | undefined;
+	let startingStop = false, insideRun = false, cancelledStream = false;
+	let streamingInput = false, deferredCut = false;
+	const retryPaused = "Summary retry paused. Original history retained. Reconcile any previous request first. To retry explicitly, supply a focus with /compact <focus>.";
+	// A stock overflow may revisit the same marker immediately after the
+	// first veto. Deduplicate only that warning, never a dispatch check.
+	let notifiedAttempt: string | undefined;
+	function notifySummaryPause(ctx: any, reason: string, manual: boolean, expected?: string) {
+		let marker: string | undefined;
+		try { if (!manual) marker = openAttempt(ctx.sessionManager.getBranch(), semanticKey); }
+		catch { /* A broken journal must not prevent the original veto. */ }
+		if ((expected && expected !== marker) || (marker && marker === notifiedAttempt)) return;
+		ctx.ui?.notify?.(reason, "warning");
+		notifiedAttempt = marker;
+	}
+	let cancelAdmissionWait: (() => void) | undefined;
+	const stoppedRuns = new WeakSet<AbortSignal>();
+	// Print/RPC can preserve the abort reason. The interactive renderer
+	// overwrites it before persistence and Goal's agent_end pause notice.
+	const flightStops = new WeakMap<AbortSignal, Attempt>();
+	let terminalRepair: Attempt | undefined;
+	const repairFirst = "Summary outcome unknown. Check the prior attempt, then run `/compact Keep instructions, results and next steps`. Wait for success before resuming.";
+	function resetCheckpoint() {
+		cancelAdmissionWait?.();
+		refusedCut = heldRequest = undefined;
+		checkpoint = quiet = undefined;
+		blockedFlight = terminalRepair = undefined;
+		notifiedAttempt = undefined;
+		localSummaryStop = undefined;
+		preflightStop = undefined;
+		startingStop = insideRun = cancelledStream = streamingInput = deferredCut = false;
+	}
+	function stopCheckpointRun(ctx: any) {
+		const run = ctx.signal;
+		if (!run) return;
+		stoppedRuns.add(run);
+		if (!run.aborted) ctx.abort();
+	}
+	// Abort the response, never preparation of the owner's input. At agent_start
+	// the new messages are not yet durable. Check again after Pi saves them:
+	// the optional budget event sees the routed model; stock sees the context.
+	// Neither a large input nor a local stop authorizes a second synthesis.
+	function currentFlight(ctx: any, flight: Attempt) {
+		return blockedFlight === flight && config.semanticSummary === undefined &&
+			flight.session === ctx.sessionManager.getSessionId() && flight.file === ctx.sessionManager.getSessionFile?.() &&
+			flight.source === recoveryRouteKey(ctx.model) && guardedCodexSummary(ctx.model) &&
+			handoff.managed(ctx) && openAttempt(ctx.sessionManager.getBranch(), semanticKey) === flight.id;
+	}
+	function stopBlockedFlight(ctx: any, cutModel?: any) {
+		const flight = blockedFlight;
+		if (!flight || !ctx.signal || ctx.signal.aborted || !currentFlight(ctx, flight)) return false;
+		// Only the caller that just voted for a required cut supplies cutModel.
+		if (cutModel ? flight.source !== recoveryRouteKey(cutModel) : !handoff.requiresCut(ctx, ctx.model)) return false;
+		flightStops.set(ctx.signal, flight);
+		stopCheckpointRun(ctx);
+		if (ctx.mode !== "tui") notifySummaryPause(ctx, repairFirst, false, flight.id);
+		return true;
+	}
+	function softCheckpoint(ctx: any, tokens: number, reserve: number, anchor?: string): Pause | undefined {
+		const hard = ctx.model.contextWindow - reserve / 2;
+		if (reserve > 0 && tokens < hard) return { route: recoveryRouteKey(ctx.model), anchor,
+			ceiling: Math.min(hard, tokens + Math.min(4096, reserve / 8)) };
+	}
+	function interruptedCheckpoint(event: any, ctx: any) {
+		const cut = checkpoint, deferred = deferredCut;
+		checkpoint = undefined;
+		deferredCut = false;
+		if (event.deferred || deferred || sessionClosed || !event.aborted ||
+			(event.reason !== "threshold" && event.reason !== "overflow") || !handoff.managed(ctx)) return;
+		// An earlier handler may prevent us from seeing the operation at all.
+		if (!handoff.active(ctx)) handoff.begin(ctx, ctx.model);
+		const source = event.interruption ?? cut?.signal.reason?.source;
+		const legacyStop = source === undefined && cut?.signal.aborted && cut.signal.reason?.name === "AbortError";
+		// Stock gives the same public terminal receipt for an earlier veto and
+		// a stop before session_before_compact. Neither authorizes a retry.
+		const unknown = !cut && source === undefined && event.fromExtension === false;
+		if (!unknown && !legacyStop && source !== "escape" && source !== "abort_compaction" && source !== "session_abort") return;
+		if (unknown) ctx.ui?.notify?.("Compaction stopped before admission (cause unknown). History retained.", "warning");
+		// An earlier async handler can outlive the entire operation. In that
+		// case the host terminal event, not the late handler, owns the stop.
+		if (event.reason === "threshold" && !unknown && !legacyStop) {
+			const pause = cut ? cut.pause : softCheckpoint(ctx, ctx.getContextUsage?.()?.tokens ?? 0,
+				handoff.settings(ctx).reserveTokens ?? 0, ctx.sessionManager.getLeafId?.());
+			if (pause) quiet = { ...pause, until: performance.now() + 60_000 };
+		}
+		cancelledStream = true;
+		if (ctx.signal) {
+			if (!cut || cut.run === ctx.signal) stopCheckpointRun(ctx);
+		} else if (source !== "session_abort" && !insideRun && ctx.isIdle?.() === false) {
+			// Aborting while Pi is preparing would discard the initiating input.
+			startingStop = true;
+		}
+		// A local abort is not a receipt from the provider. Tell the owner
+		// before another prompt, without treating an early veto as a POST.
+		if (cut?.attempt && cut.signal.aborted) {
+			if (cut.attempt.ordinary) {
+				const flight = cut.attempt, sm = ctx.sessionManager;
+				blockedFlight = flight;
+				if (cut.run && cut.run === ctx.signal && stoppedRuns.has(cut.run)) flightStops.set(cut.run, flight);
+				// Preparation can still append the user, and a post-run checkpoint
+				// must not rewrite a completed answer. No adjacent aborted assistant
+				// in either case. Record only a local veto, never server closure.
+				if (!cut.run && !ctx.signal && config.semanticSummary === undefined &&
+					flight.session === sm.getSessionId() && flight.file === sm.getSessionFile?.() && flight.source === recoveryRouteKey(ctx.model) &&
+					sm.getLeafId() === flight.id && openAttempt(sm.getBranch(), semanticKey) === flight.id) {
+					try {
+						pi.appendEntry(stopType, { attempt: flight.id });
+						if (!hasLocalAbort(sm, flight.id, ctx.model)) throw new Error("stop not recorded");
+					} catch {
+						ctx.ui?.notify?.("Local stop not confirmed in the journal. Check storage before reopening. The summary remains unresolved.", "warning");
+					}
+				}
+			}
+			notifySummaryPause(ctx, "Summary interrupted locally. The request may have reached the provider. History retained. Reconcile it before using /compact <focus>.", false, cut.attempt.id);
+		}
+	}
+	function refreshPendingView(ctx: any) {
+		// Pi compares model identity, not limits, for model_select. Start a
+		// new view on a same-ID resize; previously bound payloads still fail.
+		// A declared output as large as the entire window cannot fit even
+		// on a same-route prompt after a terminal answer or a legacy cut.
+		const wide = ctx.model?.contextWindow > 0 && ctx.model.maxTokens >= ctx.model.contextWindow;
+		if ((wide || handoff.pending()) && !handoff.active(ctx) && handoff.managed(ctx)) handoff.begin(ctx, ctx.model);
+	}
+
+	// On the admission host a cancelled soft checkpoint suppresses a second
+	// threshold for one minute, including a mandatory one. Never retry the
+	// stopped run. Only hold an already admitted NEW prompt that actually
+	// needs space, before returning its budget vote. Pi still owns the cut.
+	if (recoveryProjectionSupported) safeOn("session_request_budget", async (event, ctx) => {
+		refreshPendingView(ctx);
+		if (!handoff.requiresCut(ctx, event.model)) return;
+		event.requireCompaction();
+		if (stopBlockedFlight(ctx, event.model)) return;
+		const signal: AbortSignal | undefined = ctx.signal;
+		if (!quiet || !signal || signal.aborted || quiet.route !== recoveryRouteKey(event.model)) return;
+		if (openAttempt(ctx.sessionManager.getBranch(), semanticKey)) {
+			if (quiet.until > performance.now()) ctx.ui?.notify?.(retryPaused, "warning");
+			return;
+		}
+		const ms = Math.ceil(quiet.until - performance.now());
+		if (ms <= 0) { quiet = undefined; return; }
+		const { anchor, ceiling } = quiet;
+		if ((anchor && !ctx.sessionManager.getBranch().some((e: any) => e.id === anchor)) ||
+			(ctx.getContextUsage?.()?.tokens ?? 0) >= ceiling) return;
+		const key = "multi-account-admission";
+		ctx.ui?.setStatus?.(key, `Waiting for Pi's compaction cooldown (${Math.ceil(ms / 1000)}s). Esc to stop.`);
+		try {
+			await new Promise<void>(resolve => {
+				const done = () => {
+					clearTimeout(timer);
+					signal.removeEventListener("abort", done);
+					if (cancelAdmissionWait === done) cancelAdmissionWait = undefined;
+					resolve();
+				};
+				const timer = setTimeout(done, ms + 1);
+				cancelAdmissionWait = done;
+				signal.addEventListener("abort", done, { once: true });
+				if (signal.aborted) done();
+			});
+		} finally { ctx.ui?.setStatus?.(key, undefined); }
 	});
-	safeOn("context_with_system", (event: any, ctx: any) => {
-		const preserved = preserveInterrupted(event?.messages);
-		const messages = preserved ?? event?.messages;
-		// The foreground request as sent, so a summary request can repeat it from the prompt cache.
-		if (anthropicCompaction && Array.isArray(messages) && ctx?.model?.api === "anthropic-messages")
-			lastTranscript = { model: `${ctx.model.provider}/${ctx.model.id}`, messages: [...messages] };
-		return preserved ? { messages: preserved } : undefined;
+
+	if (recoveryProjectionSupported) safeOn("context_with_system", (event, ctx) => {
+		refreshPendingView(ctx);
+		if (!handoff.managed(ctx)) return;
+		recoveryContext = ctx;
+		stopBlockedFlight(ctx);
+		return handoff.project(event.messages, ctx);
+	});
+	safeOn("context_with_system", (event, ctx) => {
+		// Capture after projection so native compaction sees the actual foreground prefix.
+		if (anthropicCompaction && Array.isArray(event.messages) && ctx.model?.api === "anthropic-messages")
+			lastTranscript = { model: `${ctx.model.provider}/${ctx.model.id}`, messages: [...event.messages] };
 	});
 
 	// ---- mid-run context guard --------------------------------------------
@@ -11879,6 +12865,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 
 	safeOn("context", (event: any, ctx: any) => {
 		if (!contextGuardActive()) return undefined;
+		if (handoff.active(ctx)) return; // do not pre-empt Pi's semantic compaction with generic stubs
 		contextGuardHookSeen = true; // proof the host still calls us before each request
 		if (typeof ctx?.compact !== "function")
 			contextGuardWarn(
@@ -11978,9 +12965,30 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// guard's accounting for the rest of the session.
 	safeOn("message_end", (event: any, ctx: any) => {
 		if (Number.isFinite(ctx.model?.contextWindow)) recoverySourceWindows.set(`${ctx.model.provider}/${ctx.model.id}`, ctx.model.contextWindow);
-		const recovered = event.message;
-		if (recovered?.role === "assistant" && recovered.stopReason !== "error" && recovered.stopReason !== "aborted" &&
-			`${recovered.provider}/${recovered.model}` === recoveryTarget) recoveryTarget = undefined;
+		if (event.message?.role === "assistant") awaitingToolResponse = event.message.stopReason === "toolUse";
+		// Keep wide transitions through tool results and the immediate Goal
+		// report. For ordinary Codex turns the next request has its own guard;
+		// keep the SDK's fresh usage estimate and lower cap after the tool.
+		if (event.message?.stopReason !== "toolUse" || (ctx.model?.api === "openai-codex-responses" &&
+			ctx.model.maxTokens < ctx.model.contextWindow)) handoff.settle(event.message);
+		if (localSummaryStop && ctx.signal === localSummaryStop && !localSummaryStop.aborted && event.message?.role === "assistant") {
+			const message = recoveryRetryGate.annotateLocalStop(ctx.sessionManager, ctx.model, event.message);
+			if (message) return { message };
+		}
+		// At the hard threshold Pi's local route fence can still supply the
+		// diagnostic text for an already-aborted run. Never relabel an error,
+		// a provider response or an interruption outside this exact signal.
+		if (ctx.signal?.aborted && stoppedRuns.has(ctx.signal) && event.message?.role === "assistant" &&
+			event.message.stopReason === "aborted" && event.message.usage?.totalTokens === 0) {
+			const m = event.message, flight = flightStops.get(ctx.signal);
+			const local = m.errorMessage === "Request not sent: compaction did not free enough room. Your instruction and history remain in this session. Use /compact or select an available model.";
+			if (flight && !m.responseId && m.provider === ctx.model?.provider && m.model === ctx.model.id && m.api === ctx.model.api &&
+				(local || m.errorMessage === "Operation aborted" || m.errorMessage === "This operation was aborted") && currentFlight(ctx, flight)) {
+				if (ctx.mode === "tui") terminalRepair = flight;
+				return { message: { ...m, errorMessage: repairFirst } };
+			}
+			if (local) return { message: { ...m, errorMessage: "Response cancelled during compaction. History retained." } };
+		}
 		if (!contextGuardActive()) return undefined;
 		const usage = event?.message?.usage;
 		if (usage) contextGuardLlmCalls++;
@@ -12012,7 +13020,17 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		return undefined;
 	});
 
-	safeOn("agent_start", () => {
+	safeOn("agent_start", (_event, ctx) => {
+		insideRun = true;
+		terminalRepair = undefined;
+		localSummaryStop = undefined;
+		const stop = startingStop || (preflightStop && preflightStop.session === ctx.sessionManager.getSessionId() &&
+			preflightStop.route === recoveryRouteKey(ctx.model));
+		preflightStop = undefined;
+		startingStop = false;
+		if (stop) stopCheckpointRun(ctx);
+		else stopBlockedFlight(ctx);
+		awaitingToolResponse = false;
 		contextGuardNotifiedThisRun = false;
 		return undefined;
 	});
@@ -12147,8 +13165,31 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// The only safe place to run a real compaction: the agent has settled, nothing is streaming,
 	// and no continuation is waiting to be dispatched (compact() aborts, and aborting a queued
 	// continuation would strand the work the failover logic just rescued).
-	safeOn("agent_settled", (_event: any, ctx: any) => {
-		if (!contextGuardActive()) return undefined;
+	safeOn("agent_settled", (event: any, ctx: any) => {
+		const repair = terminalRepair;
+		terminalRepair = undefined;
+		const failed = localSummaryStop;
+		localSummaryStop = undefined;
+		insideRun = startingStop = false;
+		notifiedAttempt = undefined;
+		heldRequest = undefined;
+		// After the generic resume suggestion. No editor rewrite, automatic
+		// retry or competing continuation; only a focused owner action can retry.
+		if (repair && event.aborted && !sessionClosed && currentFlight(ctx, repair)) {
+			ctx.ui?.notify?.("Summary outcome unknown. History retained. Check the prior attempt before requesting a new summary:\n/compact Keep instructions, results and next steps\nWait for success before resuming.", "warning");
+			return;
+		}
+		const batch = retryBatch;
+		retryBatch = undefined;
+		if (batch) {
+			if (!event.aborted && !failed && !hasPendingResume() && !currentPromptSwitch && automaticFailoverEnabled() &&
+				ctx.isIdle() && ownsFailedTurn(ctx, batch) && !isFailoverExempt(batch.model.provider)) {
+				armTemporaryRetry(ctx, batch.model, settledRetry, batch.cursorStall, batch.delay, batch);
+			} else logEvent("retry_batch_cancelled", { reason: "superseded or cancelled" });
+		}
+		// A later agent_end listener may have stopped this Goal after our injection.
+		if ((activeResumeWatch || hasPendingResume()) && !recoveryStillOwned(ctx)) return;
+		if (failed || !contextGuardActive()) return undefined;
 		if (contextGuardAccessFailure || !contextGuardWantsCompaction || contextGuardCompactionInFlight) return undefined;
 		if (Date.now() < contextGuardCompactionRetryAfter) return undefined;
 		if (Date.now() - contextGuardLastCompactionAt < CONTEXT_GUARD_COMPACTION_COOLDOWN_MS)
@@ -12216,14 +13257,28 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 
 	// A compaction happened (ours, Pi's, or the user's /compact): the message list is rebuilt, so
 	// every elision key now points at history that is no longer in the request. Start clean.
-	safeOn("session_compact", (event: any) => {
+	safeOn("session_compact", async (event: any, ctx: any) => {
+		const cut = checkpoint;
+		const source = ctx.model;
+		const refusedUntil = source?.api === "openai-codex-responses" && handoff.managed(ctx) &&
+			compactionObservation?.refusedAccounts?.has(source.provider) ? refusalUntil(source.provider) : 0;
+		checkpoint = quiet = undefined;
+		blockedFlight = undefined;
+		preflightStop = undefined;
+		startingStop = cancelledStream = streamingInput = deferredCut = false;
 		if (recoveryProvisional) {
 			if (event.compactionEntry?.details?.[RECOVERY_DETAIL]?.archiveId === recoveryProvisional) archives.committed(recoveryProvisional);
 			else archives.discard(recoveryProvisional);
 		}
 		recoveryProvisional = undefined;
 		recoveryController = undefined;
+		summaryCut = undefined;
 		recoveryRetryGate.clear();
+		if (event.compactionEntry && handoff.managed(ctx)) {
+			if (event.compactionEntry.details?.[semanticKey]) handoff.begin(ctx, ctx.model);
+			else handoff.checkpoint(ctx);
+		}
+		recordSummaryRetries(event);
 		finishCompactionObservation("success");
 		contextGuardElided.clear();
 		contextGuardAccessFailure = undefined;
@@ -12232,6 +13287,18 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		settleContextGuardCompaction();
 		contextGuardLastRaw = 0;
 		contextGuardTrimmedLastRequest = false;
+		if (refusedUntil > Date.now() && event.compactionEntry?.details?.[semanticKey]) {
+			refusedCut = { provider: source.provider, session: ctx.sessionManager.getSessionId(), until: refusedUntil };
+			// An actual refusal supersedes an earlier forecast override. A
+			// subsequent explicit selection can still establish a fresh pin.
+			if (hasManualPin(source.provider)) manualPinnedProvider = undefined;
+			if (hasFailoverPin(source.provider)) failoverPinnedProvider = undefined;
+			// No extra continuation. Outside request admission Pi will resolve
+			// the route afresh for the pending response. Manual cuts stay put.
+			if (cut && !cut.admission && !cut.signal.aborted && cut.run === ctx.signal &&
+				(event.pendingResponse || event.willRetry || awaitingToolResponse) && !userAbortedChain && !ctx.signal?.aborted)
+				await ensureReadyModel(ctx, "working account refused summary");
+		}
 		return undefined;
 	});
 
@@ -12291,11 +13358,12 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	let compactionWakeRetrySequence = 0;
 	let compactionWakeSubmissionFailures = 0;
 	let recoveryUiContext: any;
-	let compactionObservation: { owner: symbol; startedAt: number; signal?: AbortSignal; quotaRecorded?: boolean;
+	let compactionObservation: { owner: symbol; startedAt: number; signal?: AbortSignal; nativeSplit: boolean; refusedAccounts?: Set<string>;
 		refusal?: { model: RouteModelRef; error: string; retryAfterMs?: number; status?: number }; cleanup: () => void;
 		nativeAttempt?: { provider: string; id: string };
+		quotaNotes?: Map<string, { error: string; retryAt: number }>;
 		observeNativeRequest: (model: { provider: string; id: string }) => void;
-		phase: (route: string, timeoutMs: number) => void } | undefined;
+		phase: (route: string, timeoutMs: number, totalMs?: number) => void } | undefined;
 
 	function clearAutoContinueBudgetNotice(ctx = recoveryUiContext) {
 		autoContinueBudgetNotified = false;
@@ -12384,17 +13452,25 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		} catch (error) { rejected(error); }
 	}
 
-	function finishCompactionObservation(outcome: string, error?: string, owner?: symbol) {
+	function recordSummaryRetries(event: any) {
+		if (Number.isSafeInteger(event?.summaryRetries) && event.summaryRetries > 0) {
+			logEvent("compaction_retries", { session: sessionInstanceId, scheduled: event.summaryRetries });
+		}
+	}
+
+	function finishCompactionObservation(outcome: string, error?: string, owner?: symbol, source?: unknown) {
 		const observation = compactionObservation;
 		if (!observation || (owner && owner !== observation.owner)) return;
 		const receipt = observation.refusal;
-		if (receipt && (outcome === 'failed' || outcome === 'aborted') && !compactionAccessFailure(error)) {
+		if (receipt && (outcome === 'failed' || outcome === 'aborted' || outcome === 'timeout') && !compactionAccessFailure(error)) {
 			recordNativeQuota(receipt.model, receipt.error, receipt.retryAfterMs, receipt.status);
 		}
 		compactionObservation = undefined;
 		try { observation.cleanup(); } catch (failure) { reportExtensionError("compaction observation cleanup", failure); }
+		const interruption = typeof source === "string" && ["deadline", "extension", "session_abort", "manual_takeover",
+			"abort_compaction", "escape", "dispose"].includes(source) ? source : undefined;
 		logEvent("compaction_end", { session: sessionInstanceId, outcome, elapsedMs: Date.now() - observation.startedAt,
-			...(error ? { error: error.slice(0, 200) } : {}) });
+			interruption, ...(error?.includes("UND_ERR_SOCKET") ? { code: "UND_ERR_SOCKET" } : {}) });
 	}
 
 	function beginCompactionObservation(event: any, ctx: any) {
@@ -12402,32 +13478,49 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		const owner = Symbol("compaction observation");
 		const startedAt = Date.now();
 		let timeoutMs: number | undefined = event?.preparation?.settings?.timeoutMs;
+		let totalMs: number | undefined;
 		let route = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown";
 		let routed = false;
 		let warned = false;
 		const publish = () => {
 			const elapsedMs = Date.now() - startedAt;
-			const budget = timeoutMs === undefined ? "native deadline not exposed by host" : `${routed ? "attempt" : "summary"} budget ${formatDelay(timeoutMs)}`;
+			const budget = totalMs !== undefined ? `total budget ${formatDelay(totalMs)}` +
+				(timeoutMs !== undefined && timeoutMs < totalMs ? ` · attempt ${formatDelay(timeoutMs)}` : "") :
+				timeoutMs === undefined ? "native deadline not exposed by host" : `${routed ? "attempt" : "summary"} budget ${formatDelay(timeoutMs)}`;
 			ctx?.ui?.setStatus?.("multi-account-compaction", `Compacting ${formatDelay(elapsedMs)} · ${budget} · ${route}`);
 			if (elapsedMs >= 120_000 && !warned) {
 				warned = true;
 				ctx?.ui?.notify?.(`Pi summary is still running (${formatDelay(elapsedMs)}; ${budget}). Elapsed time alone is not evidence of a quota failure.`, "info");
 			}
-			logEvent("compaction_wait", { session: sessionInstanceId, elapsedMs, timeoutMs: timeoutMs ?? null, routed, route });
+			logEvent("compaction_wait", { session: sessionInstanceId, elapsedMs, timeoutMs: timeoutMs ?? null, totalMs, routed, route });
 		};
-		const onAbort = () => finishCompactionObservation("aborted", undefined, owner);
+		const onAbort = () => {
+			const reason = event?.signal?.reason;
+			const deadline = reason?.name === "CompactionTimeoutError";
+			const cut = checkpoint;
+			finishCompactionObservation(deadline ? "timeout" : "aborted", undefined, owner, deadline ? "deadline" : reason?.source);
+			// Restore held editor input before InteractiveMode flushes it at
+			// compaction_end. Only stock lacks cancellable prompt preparation.
+			if (cut && cut.signal === event.signal && !sessionClosed &&
+				(reason?.source === "escape" || reason?.source === "abort_compaction" || reason?.name === "AbortError")) {
+				if (cut.run && cut.run === ctx.signal) stopCheckpointRun(ctx);
+				else if (!cut.run && !ctx.signal && ctx.isIdle?.() === false &&
+					(insideRun || reason?.name === "AbortError")) ctx.abort();
+			}
+		};
 		const timer = setInterval(() => {
 			try { publish(); } catch (error) { reportExtensionError("compaction observation", error, ctx); }
 		}, 60_000); timer.unref?.();
 		compactionObservation = { owner, startedAt, signal:event?.signal,
+			nativeSplit: !!(event?.preparation?.isSplitTurn && event.preparation.messagesToSummarize?.length && event.preparation.turnPrefixMessages?.length),
 			observeNativeRequest: model => {
 				if (!routed && compactionObservation?.owner === owner) {
 					compactionObservation.nativeAttempt = { provider: model.provider, id: model.id };
 					route = ref(model.provider, model.id);
 				}
 			},
-			phase: (nextRoute, nextTimeoutMs) => {
-				route = nextRoute; timeoutMs = nextTimeoutMs; routed = true;
+			phase: (nextRoute, nextTimeoutMs, nextTotalMs) => {
+				route = nextRoute; timeoutMs = nextTimeoutMs; totalMs = nextTotalMs; routed = true;
 				if (compactionObservation?.owner === owner) compactionObservation.nativeAttempt = undefined;
 				publish();
 			},
@@ -12439,6 +13532,16 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		logEvent("compaction_start", { session: sessionInstanceId, reason: event?.reason ?? "manual", route, timeoutMs });
 		publish();
 		if (event?.signal?.aborted) onAbort();
+	}
+
+	// A broker report carries real work. Do not race it with a generic "continue"
+	// that could reissue the task. This synchronous query can only veto our nudge.
+	function pendingReportWake(ctx: any) {
+		const sessionId = ctx?.sessionManager?.getSessionId?.();
+		let deferred = false;
+		if (sessionId) pi.events?.emit?.("pi:post-compaction-check:v1", { sessionId, defer: () => { deferred = true; } });
+		if (deferred) logEvent("compaction_continue_skipped", { reason: "broker report wake pending" });
+		return deferred;
 	}
 
 	function dispatchContextGuardContinuation(ctx: any, prompt = CONTINUE_AFTER_COMPACTION_PROMPT) {
@@ -12488,7 +13591,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			reportAutoContinueBudgetSpent(ctx);
 			return;
 		}
-		if (!allowAction("carry on after context-guard compaction", ctx)) return;
+		if (pendingReportWake(ctx) || !allowAction("carry on after context-guard compaction", ctx)) return;
 		submitCompactionWake(ctx, () => pi.sendUserMessage(prompt, {
 			deliverAs: "followUp",
 		}), "context_guard", prompt);
@@ -12499,8 +13602,14 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// Only automatic compactions. A manual /compact (or the context guard's own request at a
 		// settled boundary) is a deliberate pause, not an interruption to paper over.
 		if (event?.reason !== "threshold" && event?.reason !== "overflow") return undefined;
-		// Pi is already retrying this turn by itself; a second queued message would double up.
-		if (event?.willRetry) return undefined;
+		// A transition checkpoint can run inside Pi's pre-prompt or pre-tool
+		// threshold check. That request is still going to run even though Pi
+		// reports willRetry=false. Never inject a second task behind it.
+		// A summary never implies unfinished work. Pi owns the prompt,
+		// queue and tool loop; after a final answer only a real wake may run.
+		if ((event.compactionEntry && recoveryEnabled(ctx) && isAccountChatModel(ctx.model) &&
+			(handoff.managed(ctx) || METERED_NATIVE_PROVIDERS.has(ctx.model.provider) || ctx.model.api === "openai-codex-responses")) || event?.willRetry || event?.pendingResponse || awaitingToolResponse ||
+			(handoff.active(ctx) && event.compactionEntry?.details?.[RECOVERY_DETAIL])) return undefined;
 		// The run loop must still be live: that is what makes `hasQueuedMessages()` be consulted
 		// and the follow-up queue be drained. When the session is idle the same call would instead
 		// append a stray message that nothing ever delivers.
@@ -12520,7 +13629,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			return undefined;
 		}
 
-		if (!allowAction("carry on after compaction", ctx)) return undefined;
+		if (pendingReportWake(ctx) || !allowAction("carry on after compaction", ctx)) return undefined;
 		submitCompactionWake(ctx, () => pi.sendMessage({
 			customType: CONTINUE_AFTER_COMPACTION_TYPE,
 			content: CONTINUE_AFTER_COMPACTION_PROMPT,
@@ -12552,7 +13661,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			| { kind?: string; sessionId?: string; cwd?: string; model?: RouteModelRef }
 			| undefined;
 		if (request?.kind !== "background") {
-			unmanagedRefusal = undefined; // A new dispatch cannot inherit a previous request's 429.
+			foregroundRefusal = undefined; // No new dispatch inherits an earlier HTTP response.
 			noteProviderRequestObserved();
 			if (request?.model?.provider && request.model.id) compactionObservation?.observeNativeRequest(request.model);
 		}
@@ -12561,6 +13670,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			| Record<string, unknown>
 			| undefined;
 		const provider = request?.model?.provider ?? ctx?.model?.provider;
+		// A preflight or native summary can precede the next discovery cycle, and
+		// the sidecar can change without touching auth.json. Never learn routes from URLs.
+		if (provider && proxyFamilyOf(provider) && config.childProxy && slotProxyPort !== undefined)
+			syncServingRoutes(readAuthFile());
 		if (payload && typeof provider === "string") {
 			if (isCursorProviderId(provider)) {
 				payload.pi_session_id = request?.sessionId ?? ctx?.sessionManager?.getSessionId?.();
@@ -12631,6 +13744,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// work now; otherwise a same-session replacement leaves an ownerless disk marker.
 		// This does not transfer or resume the superseded task in the new root.
 		clearPendingContinuation();
+		detachTurnCheck?.();
+		detachTurnCheck = undefined;
 		supersededRoot = true;
 		subagentChild = true;
 		sessionClosed = true;
@@ -12726,7 +13841,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		const raw = readAuthFileRaw()[id];
 		if (raw?.type === "api_key" && !isChildFacingPlaceholderForSlot(raw, id)) return "https://api.anthropic.com";
 		if (typeof slotProxyPort === "number") return publishedRouteFor(slotProxyPort, id);
-		if (isChildFacingPlaceholderForSlot(raw, id)) return publishedRouteFor(SLOT_PROXY_PORT, id);
+		if (config.childProxy || isChildFacingPlaceholderForSlot(raw, id)) return publishedRouteFor(SLOT_PROXY_PORT, id);
 		return "https://api.anthropic.com";
 	}
 
@@ -12775,26 +13890,49 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		catch { logEvent("auth_publication_deferred", { operation: "shadow" }); }
 	}
 
-	/** The credential to send upstream, refreshed first when the stored one has expired. */
-	async function credentialForProxy(slotId: string): Promise<AuthEntry | undefined> {
-		let entry = readAuthFile()[slotId];
-		if (!entry) return undefined;
-		if (entry.type !== "oauth" || typeof entry.access !== "string") return entry;
+	/** Resolve the actual upstream credential, never the child-facing placeholder. */
+	async function credentialForProxy(slotId: string, ctx: any, rejected?: AuthEntry): Promise<
+		{ ok: true; credential: AuthEntry | undefined } | { ok: false; status: number; message: string }
+	> {
+		const entry = readAuthFile()[slotId];
+		if (isChildFacingPlaceholderForSlot(entry, slotId)) return { ok: true, credential: undefined };
+		if (entry?.type !== "oauth" || !entry.access) return { ok: true, credential: entry };
+		const denied = { ok: false as const, status: 401, message: `OAuth authorization rejected. Run /login ${slotId}` };
+		if (invalidatedByProvider.get(slotId)?.tokenHash === credentialHash(entry)) return denied;
 		const expiry = oauthExpiryMs(entry);
-		// A minute of slack: a token that expires mid-flight fails the child's whole request, and
-		// refreshing one turn early costs nothing.
-		if (expiry !== undefined && expiry - 60_000 <= Date.now()) {
-			try {
-				await forceRefreshProvider(slotProxyContext, slotId);
-				entry = readAuthFile()[slotId] ?? entry;
-			} catch (error) {
-				logEvent("slot_proxy_refresh_failed", {
-					slot: slotId,
-					reason: error instanceof Error ? error.message : String(error),
-				});
-			}
+		// A metadata 401 can precede local expiry. Do not spend a newer login's
+		// refresh token on an older request or reuse the refused access token.
+		const refused = rejected !== undefined && !oauthCredentialChanged(rejected, entry);
+		if (!refused && (expiry === undefined || expiry - 60_000 > Date.now())) return { ok: true, credential: entry };
+
+		// A successful callback is not evidence that the token reached storage. Re-read
+		// after the exchange; a deleted slot must not fall back to the captured token.
+		let status: ForcedRefreshResult["status"] | "unusable" = "transient";
+		try {
+			const result = await forceRefreshProvider(ctx, slotId);
+			if (result.status === "refreshed" || result.status === "unsupported" || result.status === "terminal") status = result.status;
+		} catch { /* Treat an unclassified host failure as temporary. */ }
+		const current = readAuthFile()[slotId];
+		const usable = current?.type === "oauth" && !!current.access && current.access !== rejected?.access &&
+			(oauthExpiryMs(current) ?? Infinity) > Date.now();
+		if (status === "refreshed") {
+			if (usable) return { ok: true, credential: current };
+			status = "unusable";
 		}
-		return entry;
+		// A provider error can include the entire exchange body. Keep only its verdict.
+		logEvent("slot_proxy_refresh_failed", { slot: slotId, status });
+		if (current?.type === "oauth" && !oauthCredentialChanged(entry, current)) {
+			if (status === "terminal") {
+				if (!sessionClosed && !subagentChild && invalidatedByProvider.get(slotId)?.tokenHash !== credentialHash(entry)) {
+					markInvalid(slotId, denied.message, entry);
+					ctx?.ui?.notify?.(denied.message, "warning");
+				}
+				return denied;
+			}
+			// The one-minute safety margin is not the actual expiry time.
+			if (usable) return { ok: true, credential: current };
+		}
+		return { ok: false, status: 503, message: `OAuth refresh ${status} for ${slotId}; request not forwarded` };
 	}
 
 	async function readRequestBody(req: any): Promise<Buffer> {
@@ -12804,6 +13942,98 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		}
 		return Buffer.concat(chunks);
 	}
+
+	// Never serialize arbitrary provider errors, URLs, cause messages or user-supplied codes.
+	function transportCode(error: unknown): string {
+		for (let depth = 0; depth < 3 && error && typeof error === "object"; depth++) {
+			const { code, cause } = error as { code?: unknown; cause?: unknown };
+			if (typeof code === "string" && ["UND_ERR_SOCKET", "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT",
+				"UND_ERR_HEADERS_TIMEOUT", "UND_ERR_RES_CONTENT_LENGTH_MISMATCH", "ECONNRESET", "ECONNREFUSED",
+				"ETIMEDOUT", "ENOTFOUND", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE"].includes(code)) return code;
+			error = cause;
+		}
+		return "unknown";
+	}
+
+	const ticketHeader = "x-pi-local-summary-id";
+	const privateTickets = new Map<string, SummaryTicket>();
+	function summaryTickets(slot: string) {
+		if (subagentChild || sessionClosed) return;
+		const c = slotProxyCoordinator;
+		if (c?.server?.listening && slotProxyPort === SLOT_PROXY_PORT && c.members.has(activationOwner) && c.routes.has(slot))
+			return c.summaries ??= new Map<string, SummaryTicket>();
+		if (slotProxyServer?.listening && slotProxyServer !== c?.server && slotProxyRoutes.has(slot)) return privateTickets;
+	}
+
+	// Bind the adapter's exact POST to the private forwarding step. In
+	// particular, refreshing/rebinding a slot while the loopback was in
+	// flight cannot silently transfer its context to a different account.
+	function summaryRelay(slot: string, check: () => void,
+		authorize: (url: string, headers: Headers) => boolean): typeof globalThis.fetch {
+		return async (target, init) => {
+			const tickets = summaryTickets(slot), headers = new Headers(init?.headers), body = init?.body;
+			if (!tickets || headers.has(ticketHeader) || !(typeof body === "string" || body instanceof Uint8Array))
+				throw new Error("recovery:summary_binding");
+			const id = randomUUID(), digest = createHash("sha256").update(body).digest("hex");
+			const ticket: SummaryTicket = { permit(actual, url, outgoing, bytes) {
+				if (tickets.get(id) !== ticket || slot !== actual || summaryTickets(slot) !== tickets || init?.signal?.aborted ||
+					(outgoing["content-encoding"] ?? null) !== headers.get("content-encoding") ||
+					createHash("sha256").update(bytes).digest("hex") !== digest) return false;
+				check();
+				return authorize(url, new Headers(outgoing));
+			} };
+			tickets.set(id, ticket);
+			headers.set(ticketHeader, id);
+			try {
+				const response = await globalThis.fetch(target, { ...init, headers });
+				if (ticket.status === response.status) return response;
+				void response.body?.cancel().catch(() => {});
+				throw new Error("recovery:summary_outcome_unknown");
+			} finally { tickets.delete(id); }
+		};
+	}
+
+	// A foreground SSE response can stop halfway through a tool call while
+	// HTTP keepalives continue. Only Pi's own parsed events count as progress.
+	// This is a bound on one incomplete response, never a whole-turn timeout.
+	const partialStreams = new Set<{ progress: (event: any, ctx: any) => void; stop: () => void }>();
+	function observeToolStream(req: any, res: any, slot: string, fail: () => void) {
+		const ctx = slotProxyContext;
+		const run = ctx?.signal, epoch = chainEpoch, session = req.headers["session-id"];
+		if (!run || !session || session !== ctx.sessionManager?.getSessionId?.() || ctx.model?.provider !== slot ||
+			sessionClosed || subagentChild || activeResumeWatch || !config.autoRecoverStuck || !automaticFailoverEnabled()) return;
+		const route = recoveryRouteKey(ctx.model);
+		let timer: ReturnType<typeof setTimeout> | undefined, stopped = false;
+		const stop = () => { stopped = true; if (timer) clearTimeout(timer); };
+		const current = () => !stopped && !run.aborted && !sessionClosed && !subagentChild && !userAbortedChain &&
+			!activeResumeWatch && !toolInFlight && !compactionObservation && epoch === chainEpoch && run === ctx.signal &&
+			ctx.sessionManager.getSessionId() === session && recoveryRouteKey(ctx.model) === route &&
+			config.autoRecoverStuck && automaticFailoverEnabled() && !res.destroyed && !res.writableEnded;
+		const idleMs = Math.max(25, Math.min(2_147_483_647, config.stuckWatchdogMs));
+		const idle = () => {
+			try {
+				if (!current()) return;
+				if (res.writableNeedDrain) { timer?.refresh(); return; }
+				stop();
+				logEvent("slot_proxy_partial_idle", { slot, idleMs });
+				fail(); // socket failure only; Pi owns error handling and any safe retry
+			} catch { /* a retired context cannot authorize aborting a response */ }
+		};
+		const observer = { stop, progress(event: any, owner: any) {
+			if (stopped || owner.signal !== run || event.message?.provider !== slot) return;
+			if (timer) timer.refresh();
+			else if (event.assistantMessageEvent?.type === "toolcall_start" && current()) {
+				timer = setTimeout(idle, idleMs);
+				timer.unref?.();
+			}
+		} };
+		partialStreams.add(observer);
+		// Ambiguous parallel requests must not time one another out.
+		if (partialStreams.size !== 1) for (const o of partialStreams) o.stop();
+		return () => { stop(); partialStreams.delete(observer); };
+	}
+	safeOn("message_update", (event, ctx) => { for (const o of partialStreams) o.progress(event, ctx); });
+	safeOn("message_end", () => { for (const o of partialStreams) o.stop(); });
 
 	async function handleProxyRequest(req: any, res: any): Promise<void> {
 		// Pi's Codex API tries a WebSocket first and falls back to SSE when it cannot connect
@@ -12832,12 +14062,19 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			res.end(JSON.stringify({ error: { message: verdict.message } }));
 			return;
 		}
-		const credential = await credentialForProxy(verdict.route.slotId);
+		const resolved = await credentialForProxy(verdict.route.slotId, slotProxyContext);
+		if (!resolved.ok) {
+			res.writeHead(resolved.status, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: { message: resolved.message } }));
+			return;
+		}
+		const ticketId = req.headers[ticketHeader];
+		delete req.headers[ticketHeader];
 		const shaped = shapeUpstreamRequest({
 			route: verdict.route,
 			rest: verdict.rest ?? "/",
 			headers: req.headers ?? {},
-			credential,
+			credential: resolved.credential,
 		});
 		if (!shaped.ok) {
 			logEvent("slot_proxy_no_credential", {
@@ -12851,7 +14088,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 
 		let body: Buffer | undefined =
 			req.method === "GET" || req.method === "HEAD" ? undefined : await readRequestBody(req);
-		if (body && verdict.route.family === "anthropic" && credential?.type === "oauth") {
+		if (body && verdict.route.family === "anthropic" && resolved.credential?.type === "oauth") {
 			// The extension-owned billing shaping also applies to bare children. Their native
 			// host supplies OAuth identity/tool mapping through the token-shaped placeholder,
 			// but does not load this extension's billing-header maintenance.
@@ -12876,17 +14113,38 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 
 		if (res.destroyed) return;
 		const upstreamAbort = new AbortController();
+		const slot = verdict.route.slotId;
+		let bodyFailure: string | undefined;
 		const callerClosed = () => {
-			if (!res.writableFinished) upstreamAbort.abort();
+			if (!res.writableFinished && !bodyFailure) {
+				logEvent("slot_proxy_caller_closed", { slot });
+				upstreamAbort.abort();
+			}
 		};
 		res.once("close", callerClosed);
 		try {
+			let ticket: SummaryTicket | undefined;
+			if (ticketId !== undefined) {
+				const tickets = summaryTickets(slot);
+				ticket = typeof ticketId === "string" ? tickets?.get(ticketId) : undefined;
+				if (!ticket || req.method !== "POST" || !body || !ticket.permit(slot, shaped.url, shaped.headers, body)) {
+					res.writeHead(409); res.end(); return;
+				}
+				tickets!.delete(ticketId); // consume before the first upstream await
+			}
 			const upstream = await fetch(shaped.url, {
+				...(ticket && { redirect: "error" }),
 				method: req.method ?? "POST",
 				headers: shaped.headers,
 				body: body && body.length ? new Uint8Array(body) : undefined,
 				signal: upstreamAbort.signal,
 			});
+			if (ticket) {
+				if (upstream.redirected || (upstream.url && upstream.url !== shaped.url)) {
+					void upstream.body?.cancel().catch(() => {}); res.destroy(); return;
+				}
+				ticket.status = upstream.status;
+			}
 			const outgoing: Record<string, string> = {};
 			upstream.headers.forEach((value, name) => {
 				// Length and encoding are recomputed for the connection we are answering on.
@@ -12895,30 +14153,40 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			});
 			res.writeHead(upstream.status, outgoing);
 			if (upstream.body) {
-				await new Promise<void>((resolve) => {
-					const stream = Readable.fromWeb(upstream.body as any);
-					stream.on("error", () => { res.destroy(); resolve(); });
-					res.on("close", () => resolve());
-					stream.pipe(res);
-					res.on("finish", () => resolve());
+				const stream = Readable.fromWeb(upstream.body as any);
+				// Capture the source error before pipeline tears down the destination;
+				// a close from that teardown is not a caller-initiated abort.
+				stream.once("error", error => {
+					if (!upstreamAbort.signal.aborted && !res.destroyed) bodyFailure = transportCode(error);
 				});
+				const observe = !ticket && req.method === "POST" && verdict.route.family === "codex" &&
+					verdict.rest === "/codex/responses" && upstream.status === 200 &&
+					/^text\/event-stream(?:;|$)/i.test(upstream.headers.get("content-type") ?? "");
+				const release = observe ? observeToolStream(req, res, slot, () => {
+					// Never manufacture EOF or a successful tool result on a partial 200.
+					upstreamAbort.abort();
+					stream.destroy(new Error("Partial tool response idle"));
+					res.destroy();
+				}) : undefined;
+				try { await pipeline(stream, res); } finally { release?.(); }
 			} else {
 				res.end();
+				await finished(res, { cleanup: true });
 			}
-			if (!upstreamAbort.signal.aborted) logEvent("slot_proxy_forwarded", {
-				slot: verdict.route.slotId,
-				status: upstream.status,
-			});
+			if (res.writableFinished && !upstreamAbort.signal.aborted) {
+				logEvent("slot_proxy_forwarded", { slot, status: upstream.status });
+			}
 		} catch (error) {
-			// A caller cancellation is not an upstream/provider failure or a quota verdict.
-			if (upstreamAbort.signal.aborted || res.destroyed) return;
-			const reason = error instanceof Error ? error.message : String(error);
-			logEvent("slot_proxy_upstream_failed", { slot: verdict.route.slotId, reason });
-			if (!res.headersSent) {
+			if (upstreamAbort.signal.aborted) return;
+			const code = bodyFailure ?? transportCode(error);
+			if (res.headersSent) {
+				logEvent("slot_proxy_body_failed", { slot, status: res.statusCode, code });
+				// A graceful end here would turn a partial HTTP 200 into a successful EOF.
+				res.destroy();
+			} else if (!res.destroyed) {
+				logEvent("slot_proxy_upstream_failed", { slot, code });
 				res.writeHead(502, { "content-type": "application/json" });
-				res.end(JSON.stringify({ error: { message: `upstream request failed: ${reason}` } }));
-			} else {
-				res.end();
+				res.end(JSON.stringify({ error: { message: `upstream request failed: ${code}` } }));
 			}
 		} finally {
 			res.off("close", callerClosed);
@@ -13112,6 +14380,29 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		unprovisionOwnLoopbacks();
 	}
 
+	function proxiedSlots(parent: Record<string, AuthEntry>): string[] {
+		return Object.keys(parent).filter(id => {
+			const family = proxyFamilyOf(id);
+			return family && isEntryUsable(parent[id]) && !isChildFacingPlaceholderForSlot(parent[id], id) &&
+				(family !== "openai" || (!!nativeOpenAI && isOpenAIChatGPTCredential(parent[id])));
+		});
+	}
+
+	// In-memory admission only. Rebuild, don't append: a logged-out slot must
+	// disappear. A private listener never publishes into the shared cohort or files.
+	function syncServingRoutes(parent: Record<string, AuthEntry>, slots = proxiedSlots(parent)): void {
+		if (sessionClosed || !config.childProxy || slotProxyPort === undefined) return;
+		const shared = slotProxyCoordinator;
+		const routes = shared?.server?.listening && ownsSharedChildPublication() ? shared.routes :
+			slotProxyServer?.listening && slotProxyServer !== shared?.server ? slotProxyRoutes : undefined;
+		if (!routes) return;
+		routes.clear();
+		for (const id of slots) {
+			const family = proxyFamilyOf(id);
+			if (family) routes.set(id, { slotId: id, family });
+		}
+	}
+
 	/**
 	 * Publish every proxied OAuth account against the running proxy, so a child resolves the
 	 * account AND can authenticate to it. Without the second half the first is a trap.
@@ -13124,13 +14415,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			coordinator.publisher = activationOwner;
 		}
 		const parent = readAuthFile();
-		const slots = [
-			...new Set([
-				...registeredSlots,
-				...Object.keys(parent).filter((id) => proxyFamilyOf(id) !== undefined),
-			]),
-		].filter((id) => proxyFamilyOf(id) !== undefined && isEntryUsable(parent[id]) &&
-			(proxyFamilyOf(id) !== "openai" || (!!nativeOpenAI && isOpenAIChatGPTCredential(parent[id]))));
+		const slots = proxiedSlots(parent);
 		if (slots.length === 0) {
 			if (ownsSharedChildPublication()) {
 				// Keep OAuth in the parent-only sidecar while any root is active, even
@@ -13154,21 +14439,11 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			}
 			return;
 		}
-		// Every process needs local routes for the providers it registered against its own socket.
-		// Only the canonical interactive owner may advertise those routes through shared files.
-		for (const id of slots) {
-			const family = proxyFamilyOf(id);
-			if (family) slotProxyRoutes.set(id, { slotId: id, family });
-		}
+		syncServingRoutes(parent, slots);
 		if (!ownsSharedChildPublication()) {
 			logEvent("slot_proxy_local_routes_ready", { port, slots });
 			activateSharedProxy();
 			return;
-		}
-		coordinator?.routes.clear();
-		for (const id of slots) {
-			const family = proxyFamilyOf(id);
-			if (family) coordinator?.routes.set(id, { slotId: id, family });
 		}
 		// A proxy-disabled root may have registered a public URL before this root
 		// started. Retire every such route synchronously BEFORE publishing a placeholder.
@@ -13283,7 +14558,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		const kind = classifyRouteAttempt(attempt, completionFailurePatterns());
 		const provider = attempt.model.provider;
 		const modelId = attempt.model.id;
-		const errorText = attempt.errorMessage ?? "";
+		const raw = attempt.errorMessage ?? "";
+		const errorText = htmlErrorSummary(raw, attempt.response?.status) ?? raw;
 		logEvent("background_completion_attempt", {
 			operationId: attempt.operationId,
 			purpose: attempt.purpose,
@@ -13433,16 +14709,101 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		return { canSwitch, canResume, seamlessResume };
 	}
 
+	// Optional synchronous pressure signal, never an admission or quota grant.
+	// Only count known stable accounts with recent provider evidence. No
+	// usage polling, credential refresh, registration or identifiers on the bus.
+	let detachPressure: (() => void) | undefined;
+	function pressure(ctx: any, identities: Map<string, string | undefined>, routes?: Map<string, string>, requireAll = false) {
+		const now = Date.now();
+		const busy = !!(compactionObservation || recoveryController || inFlightRetry);
+		const auth = readAuthFile();
+		const pools = linkedPools(Object.entries(auth).map(([provider, entry]) => {
+			const id = accountIdentity(entry);
+			const identity = id && !/^(tok|key):/.test(id) ? id : undefined;
+			const links: string[] = [];
+			const credential = credentialHash(entry);
+			if (credential) links.push("credential:" + credential);
+			// Prefer undercounting related memberships over promising a second slot.
+			const workspace = entry.access && getCodexAccountIdFromAccessToken(entry.access);
+			for (const value of [entry.accountId, workspace]) {
+				if (typeof value === "string" && value) links.push("acct:" + hash12(value));
+			}
+			const user = entry.access && getCodexUserIdFromAccessToken(entry.access);
+			if (user) links.push("codex-user:" + hash12(user));
+			return { provider, identity, links };
+		}));
+		const foreground = ctx.model?.provider;
+		const unchanged = (provider: string) => !!auth[provider] && !!credentialHash(auth[provider]) &&
+				credentialHash(auth[provider]) === credentialHashes.get(provider) &&
+				identities.has(provider) && stableAccountFingerprint(auth[provider]) === identities.get(provider) &&
+				identities.get(provider) === credentialIdentities.get(provider);
+		if (!pools.has(foreground) || !unchanged(foreground))
+			return sparePools(undefined, [], now, busy);
+		const allowed = new Set<string | undefined>();
+		const matched = new Set<string>();
+		// Filter model blocks per label, then fold account-wide refusals across
+		// every alias. A rejected model is not evidence of a spent membership.
+		const veto = sharedRouteVeto(STATE_PATH, STATE_VERSION, now);
+		// Rotation intentionally drops duplicate accounts. Broker may probe
+		// either spelling, so v2 checks each declared label before merging.
+		for (const target of requireAll ? fallbackTargets() : activeFallbacks()) {
+			const parsed = parseTarget(target);
+			if (!parsed) continue;
+			const { provider, modelId } = parsed;
+			if (routes) {
+				const id = routes.get(provider);
+				if (!id || (modelId && id !== modelId) || isRotationExcluded({provider, id}) || isFailoverExempt(provider) ||
+					(exhaustedUntilByModel.get(ref(provider, id)) ?? 0) > now || veto(provider, id) ||
+					unmanagedLimitBackoffs.get(provider)?.refusedThisTask ||
+					!isAccountChatModel(findModelIncludingHidden(ctx, provider, id))) continue;
+				matched.add(provider);
+			}
+			allowed.add(pools.get(provider));
+		}
+		// An alias can veto but cannot add a unit. Unbound snapshots (including
+		// older saved data) are not evidence for the credential in this slot.
+		const result = sparePools(pools.get(foreground), Array.from(pools, ([provider, pool]) => {
+			const snapshot = usageByProvider.get(provider);
+			const credential = credentialHash(auth[provider]);
+			// A positive account flag is not evidence of headroom when a
+			// simultaneous window is full, stale or malformed. This veto is
+			// advisory only and never rewrites normal recovery state.
+			// Untagged legacy state may have silently dropped a partial or full
+			// window. Only the raw Codex usage response supplies this check.
+			const consistent = usageFamily(provider) === "codex" && snapshot?.provider === provider &&
+				snapshot.family === "codex" && !!snapshot.primary && snapshot.tertiary === undefined &&
+				!usageFetches.has(provider) && !usageErrors.has(provider) && (exhaustedUntilByProvider.get(provider) ?? 0) <= now &&
+				Number.isSafeInteger(snapshot.fetchedAt) && snapshot.fetchedAt <= now && snapshot.pressureSince !== undefined &&
+				snapshot.pressureSince <= snapshot.fetchedAt &&
+				snapshot.pressureWindows === (snapshot.secondary === undefined ? 1 : 2) &&
+				[snapshot.primary, snapshot.secondary].every(window => window === undefined ||
+					(!!window && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent < 100 &&
+					Number.isSafeInteger(window.resetAt) && window.resetAt > now &&
+					Number.isSafeInteger(window.windowSeconds) && window.windowSeconds! > 0));
+			return { pool, asOf: snapshot?.pressureSince, ready: consistent && !veto(provider) && allowed.has(pool) && !!credential &&
+				credential === snapshot?.credentialHash && unchanged(provider) &&
+				!usageUntrusted(provider, now) && !isInvalidated(provider) && isEntryUsable(auth[provider]) &&
+				isConfirmedAvailable(provider, now) && providerRecoveryAt(provider, now, { ignoreCeiling: true }) <= now };
+		}), now, busy);
+		// A blocked label cannot inherit a sibling's permission. Require
+		// every requested label AND every distinct pool to have qualified.
+		if (requireAll && (matched.size !== routes?.size || result.free !== allowed.size))
+			return sparePools(undefined, [], now, busy);
+		return result;
+	}
+
 	safeOn("session_start", async (event, ctx) => {
+		resetCheckpoint();
 		recoveryController?.abort();
 		archives.close();
 		recoveryRetryGate.clear();
-		recoveryTarget = undefined;
+		handoff.reset();
 		recoveryProvisional = undefined;
 		recoveryController = undefined;
+		summaryCut = undefined;
 		recoverySourceWindows.clear();
 		recoveryContext = ctx;
-		if (recoveryEnabled(ctx) && archives.list().items.length) activateRecoveryTools();
+		recoveryGoalId = undefined;
 		const startEpoch = ++chainEpoch;
 		sessionClosed = false;
 		// No one types /model before a session starts: a selection made earlier came from a host
@@ -13450,6 +14811,35 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		manualPinnedProvider = undefined;
 		if (options.supervisedClaudeSlots === "explicit-selection") {
 			superviseClaudeSelection = explicitCli.model && isClaudeSlot(ctx.model?.provider);
+		}
+		detachPressure?.();
+		detachPressure = undefined;
+		if (process.env.PI_ADAPTIVE_POOLS === "1" && !subagentChild && pi.events?.on) {
+			// A same-token workspace edit can outlive ordinary credential reconciliation.
+			// Do not reuse this session's pressure observations under a new identity.
+			const identities = new Map(Object.entries(readAuthFile()).map(([p, e]) => [p, stableAccountFingerprint(e)]));
+			const spare = pi.events.on("pi:spare-pools:v1", (query: any) => {
+				if (typeof query?.reply === "function" && automaticFailoverEnabled()) query.reply(pressure(ctx, identities));
+			});
+			// An aggregate count cannot establish intersection with the Broker's
+			// cached roster. Only public route labels enter, only a ceiling leaves.
+			const matching = (requireAll: boolean) => (query: any) => {
+				if (!automaticFailoverEnabled() || typeof query?.reply !== "function") return;
+				const labels = query.routes;
+				if (!Array.isArray(labels) || !labels.length || labels.length > 32) return;
+				const routes = new Map<string, string>();
+				for (const label of labels) {
+					if (typeof label !== "string" || !/^[a-zA-Z0-9._+-]{1,128}\/[a-zA-Z0-9._+:/-]{1,192}$/.test(label)) return;
+					const t = parseTarget(label);
+					if (!t?.modelId || (routes.has(t.provider) && routes.get(t.provider) !== t.modelId)) return;
+					if (requireAll && (routes.has(t.provider) || label !== ref(t.provider, t.modelId))) return;
+					routes.set(t.provider, t.modelId);
+				}
+				query.reply(pressure(ctx, identities, routes, requireAll));
+			};
+			const partial = pi.events.on("pi:matching-pools:v1", matching(false));
+			const complete = pi.events.on("pi:matching-pools:v2", matching(true));
+			detachPressure = () => { spare?.(); partial?.(); complete?.(); };
 		}
 		unmanagedLimitBackoffs.clear();
 		activeCooldownFailureByProvider.clear();
@@ -13472,6 +14862,14 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				owner: activationOwner, sessionId, relinquish: relinquishRoot,
 			};
 		}
+		detachTurnCheck?.();
+		// An idle host may still owe the original turn a retry. Other extensions
+		// can check synchronously before triggering a competing custom prompt.
+		// Veto only; this event neither authorizes a retry nor transfers the task.
+		detachTurnCheck = !subagentChild && sessionId ? pi.events?.on?.("pi:automatic-turn-check:v1", (data: any) => {
+			if (!sessionClosed && data?.sessionId === sessionId && typeof data.defer === "function" &&
+				hasPendingResume() && pendingResumeEnabled() && automaticFailoverEnabled()) data.defer();
+		}) : undefined;
 		if (!subagentChild) joinSharedProxy(sessionId);
 		// Pi's branch and SDK launch model belong to THIS session. Shared account
 		// telemetry (or another pane's legacy preference) cannot override them.
@@ -13583,7 +14981,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		recoveryFailures = 0;
 		breakerOpenUntil = 0;
 		responseCooldownHints.clear();
-		unmanagedRefusal = undefined;
+		foregroundRefusal = undefined;
 		handledAssistantErrors.clear();
 		clearQueuedInputs();
 		logEvent("session_start", {
@@ -13634,17 +15032,67 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			await avoidAccidentalDirectApi(ctx);
 		}
 		if (sessionClosed || chainEpoch !== startEpoch) return;
+		restoreHandoff(ctx);
 		startUsageStatusTimer(ctx);
+	});
+
+	function restoreHandoff(ctx: any) {
+		handoff.reset();
+		blockedFlight = undefined;
+		if (!automaticFailoverEnabled() || !recoveryEnabled(ctx)) return;
+		recoveryContext = ctx;
+		if (archives.list().items.length) handoff.activateTools();
+		handoff.restore(ctx);
+		rememberBlockedFlight(ctx);
+	}
+
+	function rememberBlockedFlight(ctx: any) {
+		// Restore the veto from the open flight itself. A lost stop annotation
+		// or a process exit leaves its cause unknown, not permission to issue
+		// another synthesis. If a NEW request needs that cut, the local veto
+		// is sufficient to stop it; it isn't an error from the provider.
+		const model = ctx.model, sm = ctx.sessionManager;
+		if (config.semanticSummary !== undefined || model?.api !== "openai-codex-responses" || !handoff.managed(ctx)) return;
+		const branch = sm.getBranch(), id = openAttempt(branch, semanticKey);
+		if (!id) return;
+		const i = branch.findLastIndex((e: any) => e.id === id);
+		let entry = branch[i];
+		// holdFailedSummary also writes an empty veto for older readers.
+		// Keep its id for openAttempt and deduplication. Only its adjacent,
+		// still-open parent can supply the ordinary route, never a bare veto.
+		if (entry?.type === "custom" && entry.customType === attemptType && i > 0 &&
+			entry.data && typeof entry.data === "object" && !Array.isArray(entry.data) && !Object.keys(entry.data).length &&
+			branch[i - 1].id && branch[i - 1].id !== id && entry.parentId === branch[i - 1].id) entry = branch[i - 1];
+		if (entry?.type === "custom" && entry.customType === flightType && entry.data?.route === delayRoute(model) &&
+			Object.keys(entry.data).length === 1 && guardedCodexSummary(model)) {
+			handoff.checkpoint(ctx);
+			blockedFlight = { id, session: sm.getSessionId(), file: sm.getSessionFile?.(), source: recoveryRouteKey(model), ordinary: true };
+		}
+	}
+	safeOn("session_tree", (event, ctx) => {
+		// A successful /tree excursion and return can restore the very same
+		// failed entry before a pending timer fires. Ownership did not survive.
+		if (!subagentChild && event.oldLeafId !== event.newLeafId &&
+			(pendingResume || retryBatch || inFlightRetry || currentPromptSwitch || activeResumeWatch)) {
+			claimUserControl("branch changed");
+			ctx.ui?.notify?.("Provider recovery cancelled on branch change. No automatic retry.", "info");
+		}
+		restoreHandoff(ctx);
 	});
 
 	// CRITICAL: when the current session ends — for ANY reason (quit, reload, or replacement
 	// by a new/resumed/forked session) — the extension's background activity must end with it.
 	// Kill every timer and drop the pending continuation so nothing survives the session.
 	safeOn("session_shutdown", async (_event, ctx) => {
+		resetCheckpoint();
+		detachPressure?.();
+		detachPressure = undefined;
+		detachTurnCheck?.();
+		detachTurnCheck = undefined;
 		recoveryController?.abort();
 		archives.close();
 		recoveryRetryGate.clear();
-		recoveryTarget = undefined;
+		handoff.reset();
 		finishCompactionObservation("shutdown");
 		clearRejectedCompactionWake();
 		chainEpoch++;
@@ -13673,7 +15121,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		manualPinnedProvider = undefined;
 		failoverPinnedProvider = undefined;
 		responseCooldownHints.clear();
-		unmanagedRefusal = undefined;
+		foregroundRefusal = undefined;
 		inFlightRetry = undefined;
 		handledAssistantErrors.clear();
 		ctx?.ui?.setStatus?.("multi-account-quota", undefined);
@@ -13686,39 +15134,52 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// undefined onto a spent account, because Pi's default has no timeout of its own.
 	safeOn("session_before_compact", async (event: any, ctx: any) => {
 		if (!automaticFailoverEnabled() || isFailoverExempt(ctx.model?.provider)) return undefined;
+		recoveryContext = ctx;
+		// A delayed handler can run even after a newer checkpoint starts.
+		if (event.signal?.aborted && event.signal.reason?.name !== "AbortError") return { cancel: true };
+		if (event.reason !== "manual" && (startingStop || (streamingInput && cancelledStream && !ctx.signal))) {
+			deferredCut = true;
+			return { cancel: true };
+		}
+		// Do not replace the failed assistant tail while Pi still needs it to
+		// drain queued user input. The actual request is always admitted again.
+		if (event?.reason === "threshold" && !event.requestAdmission && handoff.active(ctx) && ctx.hasPendingMessages?.()) {
+			deferredCut = true;
+			return { cancel: true, deferred: "queued_input", reason: "include queued input before destination admission" };
+		}
+		if (event?.reason === "threshold" && !event.requestAdmission && handoff.canDeferThreshold(ctx)) {
+			deferredCut = true;
+			// Older hosts report an intentional deferral as an extension veto.
+			if (settleSwitch) settleSwitch.deferredThreshold = true;
+			return { cancel: true, deferred: "projection", reason: "destination request fits without replacing the canonical history" };
+		}
+		quiet = undefined;
+		checkpoint = (event.reason === "threshold" || event.reason === "overflow") && event.signal && handoff.managed(ctx)
+			? { signal: event.signal, run: ctx.signal, admission: !!event.requestAdmission, pause: event.reason === "threshold"
+				? softCheckpoint(ctx, event.preparation?.tokensBefore, event.preparation?.settings?.reserveTokens,
+					event.branchEntries?.at(-1)?.id) : undefined }
+			: undefined;
 		beginCompactionObservation(event, ctx);
 		if (event?.reason === "overflow") lastContextOverflowAt = Date.now();
-		recoveryContext = ctx;
-		if (recoveryEnabled(ctx) && (recoveryTarget || event?.reason === "overflow" || !isCurrentModelReady(ctx))) {
-			const recovered = await runSourceRecovery(event, ctx);
-			if (recovered !== undefined) return recovered;
-		}
-		// Any native failure falls through to the ordinary compaction path below.
-		if (anthropicCompaction) {
-			const native = await nativeAnthropicCompaction(event, ctx);
-			if (native) return native;
-		}
-		if (options.codexCompaction && /^openai-codex(?:-account-[1-9]\d*)?$/.test(ctx.model?.provider ?? "") && ctx.model?.api === "openai-codex-responses") {
-			// This is the sole owner for opted-in Codex work. Never leak a throw/undefined
-			// through safeOn: Pi would silently run its untimed default compactor.
-			try {
-				if (event.signal?.aborted || sessionClosed) return compactionCancelled("compaction aborted");
-				if (queuedUserInputs.length > 0) {
-					const flushDelay = nextModelAvailabilityDelayMs(ctx);
-					if (flushDelay !== undefined && flushDelay <= QUEUE_FLUSH_SOON_MS)
-						return compactionCancelled("compaction cancelled: failover queue must flush");
-				}
-				const owned = await options.codexCompaction(event, ctx);
-				if (event.signal?.aborted || sessionClosed || (owned && "cancel" in owned && owned.cancel)) return compactionCancelled("compaction aborted");
-				if (owned && "compaction" in owned && owned.compaction?.summary?.trim()
-					&& Number.isFinite(owned.compaction.tokensBefore) && owned.compaction.tokensBefore >= 0
-					&& owned.compaction.firstKeptEntryId === event.preparation?.firstKeptEntryId)
-					return owned;
-				return compactionCancelled("Codex compaction delegate returned no valid result");
-			} catch {
-				return compactionCancelled("Codex compaction delegate failed; previous history preserved");
+		try {
+			if (event.reason !== "manual" && localSummaryStop && (!ctx.signal || localSummaryStop === ctx.signal))
+				return compactionCancelled("Pi summary stopped for this response; original history retained");
+			if (contextGuardAccessFailure && event.reason !== "manual" && recoveryEnabled(ctx))
+				return compactionCancelled("Pi summary paused after access refusal; original history retained");
+			const routing = config.semanticSummary !== undefined || summaryNeedsRouting(event, ctx);
+			if (routing === true) return await routePiSummary(event, ctx);
+			if (anthropicCompaction) {
+				const native = await nativeAnthropicCompaction(event, ctx);
+				if (native) return native;
 			}
+			if (routing === "alternate") return await routePiSummary(event, ctx);
+		} catch {
+			// Pi treats a thrown handler as "use default". Never let a planning
+			// failure authorize an oversized request to the active account.
+			if (handoff.managed(ctx)) handoff.begin(ctx, ctx.model);
+			return compactionCancelled("Pi summary planning failed; original history retained");
 		}
+		if (ownsCodexCompaction(ctx.model)) return delegateCodexCompaction(event, ctx);
 		const result = await runHealthyCompaction(event, ctx);
 		if (result !== undefined) return result;
 		// The host runs its own default compaction on the ACTIVE account with no timeout.
@@ -13757,7 +15218,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 					: "active account unavailable for compaction",
 			};
 		}
-		return undefined;
+		return nativeSummaryRecovery(event, ctx);
 	});
 
 	// `session_compact` fires only when a summary lands. Pi >=0.84.3 exposes the matching
@@ -13765,8 +15226,40 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// never emitted to extensions, so subscribing to that name made unit tests green while live
 	// cancellations bypassed this recovery path entirely.
 	safeOn("session_compact_failed", (event: any, ctx: any) => {
+		const observed = compactionObservation;
+		if (observed?.signal && !observed.signal.aborted && !event.deferred && handoff.managed(ctx) &&
+			ctx.model.api === "openai-codex-responses" && !sessionClosed) {
+			// No reserve or disabled routing: the host may continue a fitting
+			// tool loop after a genuine failure. A native error alone does not
+			// identify the refused account on older Pi versions.
+			const failed = event.fromExtension === false && event.aborted === false &&
+				event.requestModel?.provider === ctx.model.provider && event.requestModel?.id === ctx.model.id &&
+				/(?:^|: )(?:Turn prefix )?Summarization failed: /i.test(event.errorMessage ?? "");
+			if (failed && !config.routeCompactionToHealthyAccount && !observed.refusedAccounts?.has(ctx.model.provider)) {
+				const text = event.errorMessage.replace(/^(?:Auto-compaction failed|Context overflow recovery failed|Compaction failed): /i, "");
+				// No native recovery callback when routing is off. Retain
+				// the refusal here, never select a reserve through this path.
+				nativeSummaryRefusal(event.requestModel, text);
+			}
+			const refused = !!observed.refusedAccounts?.has(ctx.model.provider);
+			const partial = failed && observed.nativeSplit && /(?:^|: )Turn prefix summarization failed: /i.test(event.errorMessage);
+			if (refused || failed) holdFailedSummary(ctx, event, !refused || partial);
+		}
+		interruptedCheckpoint(event, ctx);
+		// A manual cut has no automatic checkpoint. Arm the next response
+		// exactly as on reopen, without changing the failed operation itself.
+		if (event.reason === "manual" && !ctx.signal && !sessionClosed && recoveryEnabled(ctx)) rememberBlockedFlight(ctx);
+		// Escape or a failed preparation must not turn into a second attempt
+		// through the still-pending failover at agent_before_settle.
+		if (event.reason !== "threshold" || !settleSwitch?.deferredThreshold ||
+			(event.interruption && event.interruption !== "extension")) settleSwitch = undefined;
+		if (event.reason === "threshold" && event.deferred) {
+			logEvent("compaction_deferred", { session: sessionInstanceId, reason: event.deferred });
+			return;
+		}
 		recoveryController?.abort();
 		recoveryController = undefined;
+		summaryCut = undefined;
 		if (recoveryProvisional) { archives.discard(recoveryProvisional); recoveryProvisional = undefined; }
 		// Older hosts omit payload request metadata for native summaries. The
 		// failure event's captured identity is authoritative; ctx.model is not.
@@ -13789,7 +15282,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			recordCompactionModelFailure(nativeAttempt ?? compactionObservation?.nativeAttempt, event?.errorMessage);
 			pauseCompactionForAccessFailure(event?.errorMessage, ctx);
 		}
-		finishCompactionObservation("failed", event?.errorMessage);
+		recordSummaryRetries(event);
+		const outcome = event?.interruption === "deadline" ? "timeout" : event?.aborted ? "aborted" : "failed";
+		finishCompactionObservation(outcome, event?.errorMessage, undefined, event?.interruption);
 		// If cooldown input was waiting behind compaction, a failure must not turn that queue into
 		// a dead end. On Pi <=0.84.2 context-guard-owned ctx.compact() still reaches its onError
 		// callback; native terminal-failure notification requires the 0.84.3+ public seam.
@@ -13813,7 +15308,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	}
 	// Async re-registrations (Cursor/Codex catalog discovery) restore full model lists
 	// behind the filter's back; re-narrow at the start of every turn.
-	safeOn("message_start", (_event, ctx) => applyOnlyActiveFilter(ctx));
+	safeOn("message_start", (event, ctx) => {
+		if (event.message?.role === "user" && !cancelledStream) streamingInput = false;
+		return applyOnlyActiveFilter(ctx);
+	});
 	// Tool lifecycle also adjusts the in-flight count so a long, silent build/test command is
 	// never mistaken for a wedge and aborted mid-run.
 	safeOn("tool_execution_start", () => {
@@ -13826,6 +15324,12 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	});
 
 	safeOn("input", async (event, ctx) => {
+		// Stock can finish a delayed steer as a new prompt after the stopped
+		// stream settles. Preserve it without authorizing more work.
+		if (!event.streamingBehavior) {
+			preflightStop = undefined;
+			startingStop = cancelledStream = streamingInput = false;
+		} else streamingInput = true;
 		if (accidentalDirectStartup && ctx.model?.provider === "openai" &&
 			ctx.model?.id === "gpt-5.5") {
 			await avoidAccidentalDirectApi(ctx);
@@ -13847,7 +15351,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// arrives here goes to a model: prompt templates, skills, text that only starts with `/` or
 		// `!`, a command name after leading whitespace, prompt(..., { expandPromptTemplates: false }),
 		// or an Alt+Enter follow-up while streaming. Matching names here would let those through.
-		claimUserControl("interactive input");
+		claimUserControl("interactive input", event.streamingBehavior === "steer" || event.streamingBehavior === "followUp");
 		noteRecoveryProgress(); // a fresh user prompt → clean slate, re-enable auto-continue
 		// A manual choice is owed ONE message. This is the next one, so a reprieve that already
 		// carried a message retires here — before the readiness check consults it.
@@ -13858,7 +15362,13 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// The host's ordinary `prompt()` path has no streamingBehavior in that race and would throw
 		// "Agent is already processing" (or abort the active turn). Re-enter through the explicit
 		// follow-up queue so the user's newer intent is serialized rather than competing with it.
-		if (!ctx.isIdle()) {
+		// Pi can reserve THIS input before invoking hooks. isIdle() is then false even
+		// though there is no agent run. Replacing it with fire-and-forget sendUserMessage
+		// lets print mode exit without a single request. The public signal belongs to
+		// an actual run; retain the legacy fallback on hosts without that property.
+		const anotherRunBusy = () => !ctx.isIdle() &&
+			(!("signal" in ctx) || ctx.signal !== undefined || (event as any).streamingBehavior !== undefined);
+		if (anotherRunBusy()) {
 			// Steer, follow-up and the queued copy below all reach the provider later without
 			// passing this gate again. Decide now.
 			const wait = unmanagedWaitBlock(ctx);
@@ -13881,7 +15391,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		) {
 			// Readiness preflight awaits auth/catalog work. The session may have become busy while it
 			// was awaiting; re-check before allowing the original prompt to enter the host run.
-			if (!ctx.isIdle()) {
+			if (anotherRunBusy()) {
 				if (typeof pi.sendUserMessage === "function") {
 					await pi.sendUserMessage(queuedInputContent({ text, images: (event as any).images }), {
 						deliverAs: "followUp",
@@ -13967,15 +15477,23 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	// genuine prompt resets the per-task auto-continue counter and cancels any pending
 	// resurrection — this is what stops maxAutoContinuesPerPrompt from resetting every
 	// iteration (the bug that let the failover loop run forever).
-	safeOn("before_agent_start", async (_event, ctx) => {
+	safeOn("before_agent_start", async (event, ctx) => {
 		// The child shares the persisted recovery file with its parent. It must not only avoid
 		// switching models here; it must avoid clearing the parent's pending wake when its own
 		// explicitly selected turn starts.
 		if (subagentChild) return;
+		// A stock input preflight that outlived its cancelled stream has no
+		// new input event. Preserve that user message but don't restart it.
+		if (streamingInput && cancelledStream && event.messageType === "user") startingStop = true;
 		// Our own injected continuation (recovery fallback) must NOT be mistaken for a genuine
 		// new user prompt — otherwise it resets the auto-continue counter every iteration and the
 		// recovery loop becomes unbounded. Preserve the chain in that case.
-		if (expectingInjectedContinuation) {
+		if (event?.messageType === "custom" && event.message?.customType === RETRY_MESSAGE) {
+			continuationDispatchedForAgentTurn = true;
+			return;
+		}
+		const delayedHandoff = event?.messageType === "custom" && event.message?.customType === HANDOFF_MESSAGE && handoff.active(ctx);
+		if (expectingInjectedContinuation || delayedHandoff) {
 			expectingInjectedContinuation = false;
 			continuationDispatchedForAgentTurn = true; // this turn IS the continuation
 			await ensureReadyModel(
@@ -13992,12 +15510,15 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		);
 	});
 
+
 	safeOn("agent_start", async (_event, ctx) => {
+		recoveryGoalId = activeGoal(ctx)?.id;
 		noteResumeProgress(); // a resumed turn actually started → it is making progress
+		settleSwitch = undefined; // A natural retry or owner input won the boundary.
 		currentPromptSwitch = undefined;
 		automaticModelTarget = undefined;
 		responseCooldownHints.clear();
-		unmanagedRefusal = undefined;
+		foregroundRefusal = undefined;
 		inFlightRetry = undefined;
 		handledAssistantErrors.clear();
 		captureDesiredThinking(ctx); // remember the level BEFORE any failover can clamp it
@@ -14066,6 +15587,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	safeOn("model_select", (event, ctx) => {
 		const model = (event as any).model;
 		if (!model?.provider || !model?.id || subagentChild) return;
+		recoveryContext = ctx;
+		if ((event as any).source === "restore") restoreHandoff(ctx);
+		else handoff.begin(ctx, model);
 		// Only legacy Pi <=0.84.2 auto-persists a user-driven switch. On newer hosts this is an
 		// intentionally session-scoped selection and must not be diagnosed as settings drift.
 		pendingSettingsCheck = piAutoPersistsSelectedModel(PI_HOST_VERSION);
@@ -14146,28 +15670,27 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			? storeUsageFromHeaders(ctx, ctx.model.provider, (event as any).headers)
 			: undefined;
 		const status = (event as any).status;
-		if (Number.isInteger(status) && status >= 400 && status < 600 && ctx.model) {
-			// Response metadata is the evidence that a provider refused this request.
-			// Never infer the status from an opaque message body or log its private text.
-			logEvent("foreground_provider_http_failure", { status, provider: ctx.model.provider, model: ctx.model.id });
-		}
-		if (!automaticFailoverEnabled()) return;
 		const route = request?.model ?? ctx.model;
-		if (route?.provider && route.id && !classifyProvider(route.provider, config.qwenProvider) &&
-			!hasUnmanagedQuotaTelemetry(route.provider)) {
+		foregroundRefusal = undefined;
+		if (Number.isInteger(status) && status >= 400 && status < 600 && route?.provider && route.id) {
+			logEvent("foreground_provider_http_failure", { status, provider: route.provider, model: route.id });
+			if (!automaticFailoverEnabled()) return;
 			const model = ref(route.provider, route.id);
-			if (unmanagedRefusal?.model === model) unmanagedRefusal = undefined;
-			if (status === 429 || status === 402) {
+			if (status >= 500 || status === 401) {
+				foregroundRefusal = { model, epoch: chainEpoch, status, at: Date.now() };
+			} else if ((status === 429 || status === 402) && !classifyProvider(route.provider, config.qwenProvider) &&
+				!hasUnmanagedQuotaTelemetry(route.provider)) {
 				// Keep the full server deadline. It is session-only, so the six-hour cap for
 				// persisted forecasts does not apply. Stock Pi adapters do not call this hook
 				// for a non-2xx 402, so in practice only other hosts supply its Retry-After.
 				const headers: Record<string, string> = event.headers ?? {};
 				const delay = retryAfterHeaderMs(Object.entries(headers).find(([name]) => name.toLowerCase() === "retry-after")?.[1]);
 				const at = Date.now();
-				unmanagedRefusal = { model, epoch: chainEpoch, status, at,
+				foregroundRefusal = { model, epoch: chainEpoch, status, at,
 					retryAt: delay === undefined ? undefined : at + delay };
 			}
 		}
+		if (!automaticFailoverEnabled()) return;
 		if (status < 400 && ctx.model) {
 			noteProviderSuccessObserved();
 			noteAuthSuccess(ctx.model.provider, ctx.model.id);
@@ -14210,6 +15733,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		if (currentPromptSwitch?.to === `${message.provider}/${message.model}`) {
 			currentPromptSwitch = undefined;
 		}
+		const response = foregroundRefusal;
+		foregroundRefusal = undefined;
 		// A watchdog/user cancellation is not proof of provider health and must
 		// not clear the failure streak or close the watch's circuit breaker.
 		if (message.stopReason === "aborted") return;
@@ -14218,15 +15743,38 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			// A model reply that is not an error is a request that went out and came back — the
 			// second, independent witness for the governor, so a host that reports responses
 			// differently cannot make a healthy session look like a spinning one.
+			retryBatch = undefined;
 			noteProviderSuccessObserved();
 			noteRecoveryProgress();
 			if (message.provider && deferredUnmanagedModel?.provider === message.provider &&
 				deferredUnmanagedModel?.id === message.model) deferredUnmanagedModel = undefined;
+			// A broker wake can resume the same task without another interactive input.
+			// Only a completed answer on the refused route proves that it works again.
+			// Neither HTTP headers, a background summary nor a sibling model do that.
+			if (!staleError() && message.provider === ctx.model?.provider && message.model === ctx.model?.id &&
+				message.model && unmanagedLimitBackoffs.get(message.provider)?.refusedModel === message.model) {
+				unmanagedLimitBackoffs.delete(message.provider);
+				logEvent("foreground_route_recovered", { session: sessionInstanceId, provider: message.provider, model: message.model });
+			}
 			if (message.provider) noteAuthSuccess(message.provider, message.model, true);
 			return;
 		}
 		if (userAbortedChain || ctx.signal?.aborted) return; // user is cancelling — don't fail over
-		const errorText = assistantErrorText(message);
+		const rawError = assistantErrorText(message);
+		const held = heldRequest;
+		heldRequest = undefined;
+		// Request-admission hosts freeze the route before the mandatory cut.
+		// Let that local veto settle through the existing error owner. It is
+		// NOT a new provider refusal, and its text alone cannot switch routes.
+		if (held && held.run === ctx.signal && held.epoch === chainEpoch && held.route === recoveryRouteKey(ctx.model) &&
+			message.provider === ctx.model.provider && message.model === ctx.model.id && message.usage?.totalTokens === 0 &&
+			rawError === heldForQuota && summaryBackoff(ctx, ctx.model)) {
+			logEvent("post_cut_not_sent", { session: sessionInstanceId, provider: ctx.model.provider });
+			const candidates = findFallbackModels(ctx, ctx.model, { availableNowOnly: true, preserveQualityBand: true,
+				excludeProviders: new Set([ctx.model.provider]) });
+			if (candidates.length) await activateFallback(ctx, ctx.model, candidates, "working account refused summary");
+			return;
+		}
 		const provider =
 			typeof message.provider === "string"
 				? message.provider
@@ -14241,9 +15789,12 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 		// errors from unmanaged providers that are NOT the model the user is currently on (those
 		// are unrelated background errors we must not hijack).
 		const managed = !!classifyProvider(provider, config.qwenProvider);
-		const cachedRefusal = unmanagedRefusal?.model === ref(provider, modelId) && unmanagedRefusal.epoch === chainEpoch
-			? unmanagedRefusal : undefined;
-		if (cachedRefusal) unmanagedRefusal = undefined;
+		const cachedRefusal = response?.model === ref(provider, modelId) && response.epoch === chainEpoch
+			? response : undefined;
+		// Don't search a gateway's HTML (including SVG coordinates) for error codes,
+		// persist it as a retry reason, or copy it into the next user prompt.
+		const page = htmlErrorSummary(rawError, cachedRefusal?.status);
+		const errorText = page ?? rawError;
 		// A cached response only speaks for this error if the final error does not name another
 		// HTTP status. Decide before classification: a cached 402 must not turn a final 503 into a
 		// limit, and its Retry-After must not set the deadline of a final 429.
@@ -14287,6 +15838,10 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			classified: failureKind,
 			error: errorText,
 		});
+		if (failureKind === "unhandled" && isUnknownProxySlot(provider, errorText)) {
+			ctx.ui?.notify?.(`Local proxy has no active route for ${provider}. Check the login and run /multi-account rediscover. No automatic retry.`, "warning");
+			return;
+		}
 		if (failureKind === "unhandled" && usageFamily(provider) === "codex" &&
 			/^\{\s*"detail"\s*:\s*"Bad Request"\s*\}$/i.test(errorText.trim())) {
 			ctx.ui?.notify?.("Codex returned an opaque Bad Request; this is not quota evidence. The server did not identify the rejected field. Avoid repeating the same request; choose a different model or compact the context.", "warning");
@@ -14307,8 +15862,8 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				return;
 			}
 			if (failureKind === "transient" || failureKind === "cursor_stall") {
-				retryTemporaryFailure(ctx, failedModel, errorText);
-				return;
+				retryTemporaryFailure(ctx, failedModel, errorText, message);
+				return page ? { message: { ...message, errorMessage: page } } : undefined;
 			}
 			const hasTelemetry = hasUnmanagedQuotaTelemetry(provider);
 			// Keep the old same-route retry on telemetry-backed accounts only. For an
@@ -14316,7 +15871,7 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			if (hasTelemetry && /^429 status code \(no body\)$/i.test(errorText.trim())) {
 				const delay = responseCooldownHints.get(provider) ?? config.transientCooldownMs;
 				responseCooldownHints.delete(provider);
-				retryTemporaryFailure(ctx, failedModel, errorText, delay);
+				retryTemporaryFailure(ctx, failedModel, errorText, message, delay);
 				return;
 			}
 			const payment = structuredPaymentRefusal(message?.errorMessage);
@@ -14337,14 +15892,14 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 				const retryAt = externalRefusal?.retryAt;
 				// A fixed deadline from the refusal itself. Later prompts cannot move it.
 				const until = retryAt ?? (externalRefusal?.at ?? Date.now()) + config.transientCooldownMs;
-				unmanagedLimitBackoffs.set(provider, { until, hinted: retryAt !== undefined, refusedThisTask: true });
+				unmanagedLimitBackoffs.set(provider, { until, hinted: retryAt !== undefined, refusedThisTask: true, refusedModel: modelId });
 				if (autoContinuesThisPrompt === 0 && !deferredUnmanagedModel) {
 					deferredUnmanagedModel = { provider, id: modelId };
 				}
 				// Neither the error body nor Retry-After proves sustained credit exhaustion.
 				// Switch this task, but never arm a wake that retries the same refused provider.
 				await switchToFallback(ctx, failedModel, "external provider rate or quota limit", 0,
-					{ allowFailedRouteResume: false, cooldownCause: "rate or quota limit" });
+					{ allowFailedRouteResume: false, waitForQuotaRecovery: true, cooldownCause: "rate or quota limit" });
 				return;
 			}
 			if (failureKind === "auth" && !isRefreshable(provider)) {
@@ -14476,8 +16031,9 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			return;
 		}
 		if (failureKind === "transient" || failureKind === "cursor_stall") {
-			retryTemporaryFailure(ctx, failedModel, errorText);
+			retryTemporaryFailure(ctx, failedModel, errorText, message);
 		}
+		return page ? { message: { ...message, errorMessage: page } } : undefined;
 	});
 
 	// Pi classifies retries by message text. Only promote an account-local refusal after
@@ -14505,6 +16061,12 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 	});
 
 	safeOn("agent_end", async (event, ctx) => {
+		awaitingToolResponse = false;
+		if (retryBatch && !retryBatch.entryId) {
+			const batch = retryBatch;
+			const tail = sessionBranch(ctx)?.filter(entry => entry.type === "message").at(-1);
+			if (tail?.message === batch.message) batch.entryId = tail.id;
+		}
 		// Pi appends the failed turn to the branch after message_end; bind its entry id now, before
 		// any later entry can make the binding ambiguous.
 		if (inFlightRetry && inFlightRetry.entryId === undefined) bindInFlightRetryEntry(ctx);
@@ -14577,16 +16139,29 @@ export default function piMultiAccount(pi: ExtensionAPI, options: MultiAccountOp
 			if (!currentPromptSwitch) return;
 		}
 		if (!config.enabled || !config.autoContinue || userAbortedChain) return;
-		// agent_end precedes Pi's retry/compaction loop. Do not queue a second resume
-		// while the host still owns this run; agent_settled is the final boundary.
-		if (!ctx.isIdle()) return;
+		// Interactive Pi holds typing in its own queue until compaction_end,
+		// AFTER agent_end. A steer enqueued now would run ahead of that input.
+		// Leave the switch revocable until Pi has checked compaction and retries.
+		if (currentPromptSwitch && handoff.active(ctx) && !toolInFlight && !ctx.isIdle()) {
+			settleSwitch = { record: currentPromptSwitch, epoch: chainEpoch };
+			return;
+		}
+		if (ctx.isIdle()) await maybeDispatchContinuation(ctx);
+	});
+
+	if (recoveryProjectionSupported) safeOn("agent_before_settle", async (event, ctx) => {
+		const pending = settleSwitch;
+		settleSwitch = undefined;
+		if (!pending || pending.record !== currentPromptSwitch || pending.epoch !== chainEpoch ||
+			sessionClosed || event.outcome !== "error" || event.continue || !handoff.active(ctx) ||
+			pending.record.to !== ref(ctx.model.provider, ctx.model.id)) return;
 		await maybeDispatchContinuation(ctx);
 	});
 
-	safeOn("agent_settled", async (_event, ctx) => {
+	safeOn("agent_settled", async (event, ctx) => {
 		refreshedClaudeSlots.clear();
 		supervisedRetryAttempts = 0;
-		if (!automaticFailoverEnabled() || !ctx.isIdle()) return;
+		if (!automaticFailoverEnabled() || !ctx.isIdle() || event.aborted || !recoveryStillOwned(ctx)) return;
 		await maybeDispatchContinuation(ctx);
 	});
 
